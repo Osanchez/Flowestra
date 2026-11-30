@@ -22,8 +22,8 @@ describe('the texts', () => {
   test('word counts', () => {
     expect(words(workflowText('light'))).toBeGreaterThanOrEqual(340)
     expect(words(workflowText('light'))).toBeLessThanOrEqual(380)
-    expect(words(workflowText('full'))).toBeGreaterThanOrEqual(1040)
-    expect(words(workflowText('full'))).toBeLessThanOrEqual(1080)
+    expect(words(workflowText('full'))).toBeGreaterThanOrEqual(1110)
+    expect(words(workflowText('full'))).toBeLessThanOrEqual(1150)
   })
 
   test('0.16.0: who writes is in both texts; the design worker and briefs are scaled to the task', () => {
@@ -46,6 +46,10 @@ describe('the texts', () => {
   test('0.17.0: A1 and the cross-project line', () => {
     expect(workflowText('light')).toContain('except writing, which stays with Sonnet')
     expect(workflowText('full')).toContain('the step 2 test decides, per repository')
+  })
+
+  test('0.17.3: units tests cannot vouch for get a second reader', () => {
+    expect(WORKFLOW_STEPS_TEXT).toContain('- **Units that tests cannot vouch for get a second reader.** Where a unit could pass its tests and still be wrong (concurrency and lock ordering, memory safety, timing-dependent behaviour, security, auth, migrations, data deletion), the spec marks it, and a fresh Opus worker reviews its diff against the spec before anything is built on it or it is switched on. That reviewer is neither the worker that drafted the design nor the one that wrote the code, and its review is in addition to the orchestrator\'s own.')
   })
 
   test('no trailing newline', () => {

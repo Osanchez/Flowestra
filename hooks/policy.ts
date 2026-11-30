@@ -85,6 +85,8 @@ trigger: triggers decide who designs and reviews it, not who writes it.
 - Security, auth, migrations, data deletion, prod infra, irreversible actions.
 - No automated check and no reviewer downstream of the output.
 - Final review of any change before it is presented as done.
+- Review of a change that could pass its tests and still be wrong
+  (concurrency, memory safety, timing).
 - A conclusion that will feed a decision without the source being re-read.
 - The brief can't be written without phrases like "figure out" or "look into."
 

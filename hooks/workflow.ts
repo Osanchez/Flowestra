@@ -50,6 +50,7 @@ export const WORKFLOW_STEPS_TEXT = [
   '- **Designs the orchestrator drafts** (step 2) still go through the approval gate and into `.flowestra/decisions.md`; a small one may be a short entry.',
   '- **Cross-project designs.** The orchestrator owns these directly; the step 2 test decides, per repository, whether an Opus worker gathers its facts. No single worker sees all sides.',
   '- **The designer is never the only reviewer.** The Opus worker that drafted a design is never the sole reviewer of its implementation. The orchestrator reviews every result itself, and a delegated review goes to a fresh worker, never to a continuation of the designer.',
+  '- **Units that tests cannot vouch for get a second reader.** Where a unit could pass its tests and still be wrong (concurrency and lock ordering, memory safety, timing-dependent behaviour, security, auth, migrations, data deletion), the spec marks it, and a fresh Opus worker reviews its diff against the spec before anything is built on it or it is switched on. That reviewer is neither the worker that drafted the design nor the one that wrote the code, and its review is in addition to the orchestrator\'s own.',
   '',
   '**Spec gaps found while routing**',
   '',
