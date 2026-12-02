@@ -24,7 +24,7 @@ import {
   denyUndeclared,
   denyWrongWorker,
 } from './state'
-import { WORKER_NAMES, workerType } from './workers'
+import { LEAD_NAMES, WORKER_NAMES, workerType } from './workers'
 import { entryFromText } from './register'
 import { buildEntry, entryName, isoOf, parseStateJson, phaseIndexLine, phaseLineOfData, repoKey, shardLine, stateJson, stateUnreadablePath } from './journal'
 import { NOT_STORED } from './redact'
@@ -49,6 +49,7 @@ import { COMMAND_ARGUMENT_HINT, COMMAND_DESCRIPTION, refusedText, statusText } f
 // The file system beneath (`fs.read`, `fs.write`, `fs.exists`) is a map of
 // paths to texts; the session id and the environment are answered too.
 
+const DISCIPLINE_ID = 'flowestra:discipline'
 const SURFACES = ['terminal', 'desktop'] as const
 const T0 = 1_700_000_000_000
 const HOME = '/home/tester'
@@ -311,11 +312,21 @@ function stepBottom(on: any, holder: { usage: ReturnType<typeof usage> | null })
   })
 }
 
+/** N1's refusal text (state.ts has no exported builder: the text is spec 3.5's, verbatim). */
+function nestedOff(who: string): string {
+  return `Spawn refused: nested delegation is off for ${who}: an agent may start other agents only when its unit's delegate field allows it. Do the work yourself, and say in your answer what further work needs a worker.`
+}
+
+/** A brief with the five sections a Flowestra worker's brief must carry (G-SEC), `task` as its TASK. */
+function brief(task: string): string {
+  return `TASK: ${task}\nSCOPE: the files the task names\nACCEPTANCE: the task is done\nCHECK: the named check\nSTOP WHEN: done`
+}
+
 /** An Agent call as the engine raises it: the sonnet worker unless `extra` says otherwise. */
 async function spawn($: any, description: string, extra: Record<string, unknown> = {}) {
   return $.agent.spawn({
     tool_use_id: `tu-${description}`,
-    prompt: 'x'.repeat(420),
+    prompt: brief(`${description} ${'x'.repeat(420)}`),
     description,
     subagentType: workerType('sonnet'),
     parentModel: 'claude-opus-5-5',
@@ -492,8 +503,8 @@ async function composeBoth($: any, on: any): Promise<{ main: any[]; teammate: st
 async function checkWorkflowSections($: any, on: any, mode: 'full' | 'light' | 'off') {
   const { main, teammate } = await composeBoth($, on)
   const ids = mode === 'off'
-    ? ['intro', BOARD_PROMPT_SECTION.id, POLICY_SECTION_ID]
-    : ['intro', WORKFLOW_SECTION_ID, BOARD_PROMPT_SECTION.id, POLICY_SECTION_ID]
+    ? ['intro', BOARD_PROMPT_SECTION.id, POLICY_SECTION_ID, DISCIPLINE_ID]
+    : ['intro', WORKFLOW_SECTION_ID, BOARD_PROMPT_SECTION.id, POLICY_SECTION_ID, DISCIPLINE_ID]
   expect(main.map((s: any) => s.id)).toEqual(ids)
   if (mode !== 'off') expect(main[1].text).toBe(workflowText(mode))
   expect(teammate).toEqual(['intro'])
@@ -520,8 +531,10 @@ test('the prompt note: the policy section ends with the Opus-off note', { option
   const note = modelsNote(modelsFromOptions({ opusWorkers: false }))
   expect(note).toContain('Opus is switched off in the Flowestra settings')
   expect(main.filter((s: any) => s.id === POLICY_SECTION_ID)).toHaveLength(1)
-  expect(main[main.length - 1].id).toBe(POLICY_SECTION_ID)
-  expect(main[main.length - 1].text.endsWith(note)).toBe(true)
+  // the discipline section (0.18.0) comes after the policy's
+  expect(main[main.length - 1].id).toBe(DISCIPLINE_ID)
+  const policy = main.find((s: any) => s.id === POLICY_SECTION_ID)
+  expect(policy.text.endsWith(note)).toBe(true)
 })
 
 test('opusWorkers false: the opus worker passing model opus is refused with the suffixed text; a plain spawn runs and records ranOn', { options: { opusWorkers: false } }, async ($, on) => {
@@ -582,7 +595,7 @@ test('spawn → step → step → complete builds the expected box; the spawn is
   expect(one.model).toBe(SONNET) // the resolved model, not the alias asked
   expect(one.unitId).toBe('U1')
   expect(one.name).toBe('U1')
-  expect(one.briefChars).toBe(420)
+  expect(one.briefChars).toBe(brief(`Write the state module please ${'x'.repeat(420)}`).length)
   expect(one.flow).toEqual({ dir: 'out', at: T0 })
 
   await clock.advance(1000)
@@ -1009,7 +1022,7 @@ test('a post of { select } from the flow selects that card and a second clears i
   const w = world()
   engine(on, w)
   await start($)
-  await work($, w, 'Pick worker', { prompt: 'Read the files and report back.' })
+  await work($, w, 'Pick worker', { prompt: brief('Read the files and report back.') })
   await work($, w, 'Other worker')
   const ui: any = await $.ui.mount({ plugin: 'flowestra', component: 'Pane', requestId: 'flowestra', surface: 'terminal', props: PANE_PROPS(96) })
   expect(await ui.find({ key: 'detail' })).toBeUndefined()
@@ -1194,11 +1207,11 @@ test('a spawn stores the brief, cut to 600 characters', async ($, on) => {
   const w = world()
   engine(on, w)
   await start($)
-  await work($, w, 'Brief worker', { prompt: 'b'.repeat(900) })
-  await work($, w, 'Short worker', { prompt: '  do it  ' })
+  await work($, w, 'Brief worker', { prompt: brief('b'.repeat(900)) })
+  await work($, w, 'Short worker', { prompt: brief('  do it  ') })
   const d = detailOf(w)
-  expect(d.agents['agent-brief']).toEqual({ brief: 'b'.repeat(600), briefCut: true, tools: [] })
-  expect(d.agents['agent-short']).toEqual({ brief: 'do it', briefCut: false, tools: [] })
+  expect(d.agents['agent-brief']).toEqual({ brief: brief('b'.repeat(900)).slice(0, 600), briefCut: true, tools: [] })
+  expect(d.agents['agent-short']).toEqual({ brief: brief('  do it  ').trim(), briefCut: false, tools: [] })
 })
 
 test('a worker tool call is a run while next is pending and gone afterwards; next passes through', async ($, on) => {
@@ -1286,11 +1299,11 @@ test('/clear empties detail and ui and stops the clock; nothing is ever written 
 
 // ---------------------------------------------------------------- the Model Routing Policy: workers and offers
 
-test('session start registers the three tier workers', async ($, on) => {
+test('session start registers the three tier workers and the two lead types', async ($, on) => {
   const w = world()
   engine(on, w)
   await start($)
-  expect(w.registered).toEqual([WORKER_NAMES.haiku, WORKER_NAMES.sonnet, WORKER_NAMES.opus])
+  expect(w.registered).toEqual([WORKER_NAMES.haiku, WORKER_NAMES.sonnet, WORKER_NAMES.opus, LEAD_NAMES.sonnet, LEAD_NAMES.opus])
 })
 
 /** What the model is offered of one agent type. */
@@ -1437,12 +1450,13 @@ test('workflow agents, resumes and statusline-setup pass the gate with no unit, 
   // 0.11.0: a nested fork is refused too, and a nested spawn is held to the same units (N3)
   expect(await spawn($, 'Nested fork', { subagentType: 'fork', fork: true, parentAgentId: 'agent-x' })).toEqual({ deny: denyFork() })
   expect(await spawn($, 'Nested run', { subagentType: 'general-purpose', parentAgentId: 'agent-forked' })).toEqual({ deny: denyBuiltinNested('general-purpose') })
-  expect(await spawn($, 'Nested helper', { parentAgentId: 'agent-forked' })).toEqual({ deny: denyNested(null) })
+  expect(await spawn($, 'Nested helper', { parentAgentId: 'agent-forked' })).toEqual({ deny: nestedOff('this agent (it carries no unit)') })
   expect(w.spawnCalls).toBe(0)
   const passed = [
-    await spawn($, 'Workflow run', { subagentType: 'general-purpose', workflow: { runId: 'wf_1', agentIndex: 1 } }),
-    await spawn($, 'Resumed run', { subagentType: 'Explore', resume: { agentId: 'agent-resumed' } }),
-    await spawn($, 'Statusline run', { subagentType: 'statusline-setup' }),
+    // A3: none of these is a Flowestra worker, so a one-line prompt is no brief fault
+    await spawn($, 'Workflow run', { subagentType: 'general-purpose', workflow: { runId: 'wf_1', agentIndex: 1 }, prompt: 'Go.' }),
+    await spawn($, 'Resumed run', { subagentType: 'Explore', resume: { agentId: 'agent-resumed' }, prompt: 'Go.' }),
+    await spawn($, 'Statusline run', { subagentType: 'statusline-setup', prompt: 'Set up my status line.' }),
   ]
   for (const r of passed as any[]) expect(r.deny).toBeUndefined()
   expect(w.spawnCalls).toBe(3)
@@ -1805,18 +1819,18 @@ test('the journal: a covered spawn writes its entry, the indexes up the chain, t
   const clock = engine(on, w)
   await start($)
   await declare($, w, [unit('s1', 'sonnet', { label: 'Write the module' })], { phase: 'executing', wave: 2 })
-  await spawn($, 'Write the module', { name: 's1', prompt: 'Build it.\nAll of it.' })
+  await spawn($, 'Write the module', { name: 's1', prompt: brief('Build it.\nAll of it.') })
   const name = entryName(T0, 's1', 'agent-write')
   const folder = `${TASK1}/executing`
   const path = `${folder}/${name}.md`
   const data: any = {
     taskId: 'task-1', unitId: 's1', label: 'Write the module', audit: AUDIT.sonnet, tier: 'sonnet', kind: 'implement', phase: 'executing', wave: 2,
     agentId: 'agent-write', subagentType: workerType('sonnet'), model: SONNET, sessionId: SESSION, cwd: '/work/main', context: [],
-    spawnedMs: T0, endedMs: null, status: 'running', verdict: null, verdictMs: null, brief: 'Build it.\nAll of it.', result: null, resumes: [],
+    spawnedMs: T0, endedMs: null, status: 'running', verdict: null, verdictMs: null, brief: brief('Build it.\nAll of it.'), result: null, resumes: [],
   }
   expect(w.files[path]).toBe(buildEntry(name, data).text)
   const line = (over: Record<string, unknown>) =>
-    phaseIndexLine({ file: `${name}.md`, unitId: 's1', tier: 'sonnet', kind: 'implement', status: 'running', verdict: null, briefChars: 20, resultChars: null, audit: AUDIT.sonnet, ...over } as any)
+    phaseIndexLine({ file: `${name}.md`, unitId: 's1', tier: 'sonnet', kind: 'implement', status: 'running', verdict: null, briefChars: brief('Build it.\nAll of it.').length, resultChars: null, audit: AUDIT.sonnet, ...over } as any)
   expect(w.files[`${folder}/index.md`]).toBe(`# phase executing · 1 · updated ${isoOf(T0)}\n${line({})}\n`)
   expect(w.files[`${folder}/.shards/${SESSION}.tsv`]).toBe(`${shardLine(T0, `${name}.md`, line({}))}\n`)
   expect(w.files[`${TASK1}/index.md`]).toBe(`# task task-1 · 1 · updated ${isoOf(T0)}\nexecuting | 1 | 0/0/1 | ${isoOf(T0)}\nstate.md\n`)
@@ -1920,11 +1934,11 @@ test('context: a path#heading item is inlined into the prompt next receives; the
   await start($)
   w.files['/docs/decisions.md'] = '# Decisions\n## Alpha\nalpha text\n## Beta\nbeta text\n'
   await declare($, w, [unit('s1', 'sonnet', { context: ['/docs/decisions.md#Alpha'] })])
-  expect(await spawn($, 'Write the module', { name: 's1', prompt: 'Build it.' })).toEqual({ model: SONNET, agentId: 'agent-write' })
-  expect(w.spawned[0].prompt).toBe('Build it.\n\nContext (inlined by the Agent Board from /docs/decisions.md):\n## Alpha\nalpha text')
+  expect(await spawn($, 'Write the module', { name: 's1', prompt: brief('Build it.') })).toEqual({ model: SONNET, agentId: 'agent-write' })
+  expect(w.spawned[0].prompt).toBe(`${brief('Build it.')}\n\nContext (inlined by the Agent Board from /docs/decisions.md):\n## Alpha\nalpha text`)
   const entry = w.files[`${TASK1}/executing/${entryName(T0, 's1', 'agent-write')}.md`]!
   expect(entry).toContain('\ncwd: /work/main · context: /docs/decisions.md#Alpha (inlined 19 chars)\n')
-  expect(entry).toContain('\n## Brief\nBuild it.\n## Result\n')
+  expect(entry).toContain(`\n## Brief\n${brief('Build it.')}\n## Result\n`)
 })
 
 test('context: an item that names no file, or a heading the file lacks, is refused', async ($, on) => {
@@ -1947,16 +1961,16 @@ test('context: <task>:<unit> resolves to that unit\'s newest entry, its header a
   const clock = engine(on, w)
   await start($)
   await declare($, w, [unit('s1')])
-  await spawn($, 'One try', { name: 's1', prompt: 'first brief' })
+  await spawn($, 'One try', { name: 's1', prompt: brief('first brief') })
   await complete($, 'agent-one', 'answer', 'first answer')
   await clock.advance(1000)
-  await spawn($, 'Two tries', { name: 's1', prompt: 'second brief' })
+  await spawn($, 'Two tries', { name: 's1', prompt: brief('second brief') })
   await complete($, 'agent-two', 'answer', 'second answer')
   await declare($, w, [unit('s3', 'sonnet', { context: ['task-1:s1'] })])
-  await spawn($, 'Use the result', { name: 's3', prompt: 'Go on.' })
+  await spawn($, 'Use the result', { name: 's3', prompt: brief('Go on.') })
   const prompt: string = w.spawned[2].prompt
   const path = `${TASK1}/executing/${entryName(T0 + 1000, 's1', 'agent-two')}.md`
-  expect(prompt).toMatch(new RegExp(`^Go on\\.\\n\\nContext \\(inlined by the Agent Board from ${path.replace(/[.]/g, '\\.')}\\):\\n# task-1 · s1 · Do s1\\n`))
+  expect(prompt).toMatch(new RegExp(`^TASK: Go on\\.\\nSCOPE: [^\\n]*\\nACCEPTANCE: [^\\n]*\\nCHECK: [^\\n]*\\nSTOP WHEN: done\\n\\nContext \\(inlined by the Agent Board from ${path.replace(/[.]/g, '\\.')}\\):\\n# task-1 · s1 · Do s1\\n`))
   expect(prompt).toContain('\n## Result\nsecond answer')
   expect(prompt).not.toContain('first answer')
   expect(prompt).not.toContain('second brief') // the brief is left out
@@ -1967,8 +1981,8 @@ test('context: a resolution that throws fails open: the spawn goes through with 
   engine(on, w)
   await start($)
   await declare($, w, [unit('s1', 'sonnet', { context: ['/docs/unreadable.md'] })])
-  expect(await spawn($, 'Write the module', { name: 's1', prompt: 'Build it.' })).toEqual({ model: SONNET, agentId: 'agent-write' })
-  expect(w.spawned[0].prompt).toBe('Build it.')
+  expect(await spawn($, 'Write the module', { name: 's1', prompt: brief('Build it.') })).toEqual({ model: SONNET, agentId: 'agent-write' })
+  expect(w.spawned[0].prompt).toBe(brief('Build it.'))
   // 0.11.0: the failure is counted as a context check
   expect(gateOf(w)).toEqual(expect.objectContaining({ checkFailures: 1, recordFailures: 0 }))
   expect(gateOf(w).last).toEqual(expect.objectContaining({ where: 'context check', outcome: 'started unchecked' }))
@@ -1991,12 +2005,12 @@ test('cwd: a covered spawn runs in the task\'s repository when it differs from t
   await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, taskId: 'home', task: 'Here', units: [unit('s3')] } as any)
   await spawn($, 'Fix the module', { name: 's3' })
   expect(w.spawned[2].cwd).toBeUndefined()
-  await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, taskId: 'ext', units: [unit('s1'), unit('s2'), unit('s4')] } as any)
+  await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, taskId: 'ext', units: [unit('s1', 'sonnet', { delegate: { workers: 2 } }), unit('s2'), unit('s4')] } as any)
   await spawn($, 'Nested helper', { subagentType: 'workflow-subagent', workflow: { runId: 'wf_1', agentIndex: 1 } })
   expect(w.spawned[3].cwd).toBeUndefined()
-  // 0.11.0: a nested spawn a unit covers is gated as a main-loop one, and runs in the task's repository too
-  await spawn($, 'Check the module', { name: 's4', parentAgentId: 'agent-write' })
-  expect(w.spawned[4].cwd).toBe('/work/other')
+  // 0.18.0 (A6): a nested worker carries no unit and no cwd rewrite: its cwd is the engine's
+  await spawn($, 'Check the module', { parentAgentId: 'agent-write' })
+  expect(w.spawned[4].cwd).toBeUndefined()
 })
 
 // ---------------------------------------------------------------- 0.7.1: the repository's CLAUDE.md (P2 no)
@@ -2011,12 +2025,12 @@ test('claude.md: a Sonnet and an Opus unit of a task in another repo get <repo>/
   w.files['/work/other/CLAUDE.md'] = 'repo rules'
   w.files['/docs/decisions.md'] = '# Decisions\n## Alpha\nalpha text\n'
   await $.tool.call(EXT([unit('s1', 'sonnet', { context: ['/docs/decisions.md#Alpha'] }), unit('o1', 'opus', { kind: 'design', audit: AUDIT.opus })]))
-  await spawn($, 'Write the module', { name: 's1', prompt: 'Build it.' })
-  expect(w.spawned[0].prompt).toBe(`Build it.\n\n${CLAUDE_BLOCK}\n\nContext (inlined by the Agent Board from /docs/decisions.md):\n## Alpha\nalpha text`)
+  await spawn($, 'Write the module', { name: 's1', prompt: brief('Build it.') })
+  expect(w.spawned[0].prompt).toBe(`${brief('Build it.')}\n\n${CLAUDE_BLOCK}\n\nContext (inlined by the Agent Board from /docs/decisions.md):\n## Alpha\nalpha text`)
   const entry = w.files[`${JOURNAL}/${repoKey('/work/other')}/ext/executing/${entryName(T0, 's1', 'agent-write')}.md`]!
   expect(entry).toContain('\ncwd: /work/other · context: /work/other/CLAUDE.md (inlined 10 chars), /docs/decisions.md#Alpha (inlined 19 chars)\n')
-  await spawn($, 'Design the module', { name: 'o1', subagentType: workerType('opus'), prompt: 'Plan it.' })
-  expect(w.spawned[1].prompt).toBe(`Plan it.\n\n${CLAUDE_BLOCK}`)
+  await spawn($, 'Design the module', { name: 'o1', subagentType: workerType('opus'), prompt: brief('Plan it.') })
+  expect(w.spawned[1].prompt).toBe(`${brief('Plan it.')}\n\n${CLAUDE_BLOCK}`)
 })
 
 test('claude.md: not added for a Haiku unit, a task in the session root, a missing file, or a unit whose context names it', async ($, on) => {
@@ -2026,23 +2040,23 @@ test('claude.md: not added for a Haiku unit, a task in the session root, a missi
   w.files['/work/other/CLAUDE.md'] = 'repo rules'
   w.files['/work/main/CLAUDE.md'] = 'main rules'
   await $.tool.call(EXT([unit('h1', 'haiku', { kind: 'locate', audit: AUDIT.haiku }), unit('s1', 'sonnet', { context: ['/work/other/CLAUDE.md#Rules'] }), unit('s2', 'sonnet', { context: ['/work/other/CLAUDE.md'] })]))
-  await spawn($, 'Find it', { name: 'h1', subagentType: workerType('haiku'), prompt: 'Look.' })
-  expect(w.spawned[0].prompt).toBe('Look.')
+  await spawn($, 'Find it', { name: 'h1', subagentType: workerType('haiku'), prompt: brief('Look.') })
+  expect(w.spawned[0].prompt).toBe(brief('Look.'))
   w.files['/work/other/CLAUDE.md'] = '# Rules\nrepo rules\n'
-  await spawn($, 'Write the module', { name: 's1', prompt: 'Build it.' })
-  expect(w.spawned[1].prompt).toBe('Build it.\n\nContext (inlined by the Agent Board from /work/other/CLAUDE.md):\n# Rules\nrepo rules')
-  await spawn($, 'Test the module', { name: 's2', prompt: 'Test it.' })
+  await spawn($, 'Write the module', { name: 's1', prompt: brief('Build it.') })
+  expect(w.spawned[1].prompt).toBe(brief('Build it.') + '\n\nContext (inlined by the Agent Board from /work/other/CLAUDE.md):\n# Rules\nrepo rules')
+  await spawn($, 'Test the module', { name: 's2', prompt: brief('Test it.') })
   expect(w.spawned[2].prompt.match(/inlined by the Agent Board/g)).toHaveLength(1)
   // a task in the session's root
   await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, taskId: 'home', task: 'Here', units: [unit('s3')] } as any)
-  await spawn($, 'Fix the module', { name: 's3', prompt: 'Fix it.' })
-  expect(w.spawned[3].prompt).toBe('Fix it.')
+  await spawn($, 'Fix the module', { name: 's3', prompt: brief('Fix it.') })
+  expect(w.spawned[3].prompt).toBe(brief('Fix it.'))
   // the file does not exist
   delete w.files['/work/other/CLAUDE.md']
   await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, taskId: 'ext' } as any)
   await $.tool.call(EXT([unit('s4')]))
-  await spawn($, 'Write more', { name: 's4', prompt: 'More.' })
-  expect(w.spawned[4].prompt).toBe('More.')
+  await spawn($, 'Write more', { name: 's4', prompt: brief('More.') })
+  expect(w.spawned[4].prompt).toBe(brief('More.'))
 })
 
 test('claude.md: an unreadable file is skipped silently, with no refusal', async ($, on) => {
@@ -2050,8 +2064,8 @@ test('claude.md: an unreadable file is skipped silently, with no refusal', async
   engine(on, w)
   await start($)
   await $.tool.call(EXT([unit('s1')]))
-  expect(await spawn($, 'Write the module', { name: 's1', prompt: 'Build it.' })).toEqual({ model: SONNET, agentId: 'agent-write' })
-  expect(w.spawned[0].prompt).toBe('Build it.')
+  expect(await spawn($, 'Write the module', { name: 's1', prompt: brief('Build it.') })).toEqual({ model: SONNET, agentId: 'agent-write' })
+  expect(w.spawned[0].prompt).toBe(brief('Build it.'))
 })
 
 // ---------------------------------------------------------------- 0.7.0: forks (B2)
@@ -2275,18 +2289,32 @@ test('resumes: a resumed worker of a rejected unit is refused; a resume of an un
   ])
 })
 
-test('nested spawns: one no unit covers is refused; a tier worker named for a declared unit starts with its context inlined and an audit line', async ($, on) => {
+test('nested spawns: one from an agent no delegating unit covers is refused (N1); a tier worker under a delegating root starts with the Assignment block and no unit, context or audit line of its own', async ($, on) => {
   const w = world()
   engine(on, w)
   await start($)
-  expect(await spawn($, 'Nested helper', { parentAgentId: 'agent-x' })).toEqual({ deny: denyNested(null) })
-  expect(await spawn($, 'Nested helper', { name: 'n1', parentAgentId: 'agent-x' })).toEqual({ deny: denyNested('n1') })
+  expect(await spawn($, 'Nested helper', { parentAgentId: 'agent-x' })).toEqual({ deny: nestedOff('this agent (it carries no unit)') })
+  expect(await spawn($, 'Nested helper', { name: 'n1', parentAgentId: 'agent-x' })).toEqual({ deny: nestedOff('this agent (it carries no unit)') })
   w.files['/docs/a.md'] = 'alpha'
-  await declare($, w, [unit('s1', 'sonnet', { context: ['/docs/a.md'] })])
-  expect(await spawn($, 'Write the module', { name: 's1', parentAgentId: 'agent-x', prompt: 'Build it.' })).toEqual({ model: SONNET, agentId: 'agent-write' })
-  expect(w.spawned.at(-1).prompt).toBe('Build it.\n\nContext (inlined by the Agent Board from /docs/a.md):\nalpha')
-  expect(w.files[AUDIT_FILE]).toBe(`${new Date(T0).toISOString()} | s1 | agent-write | ${AUDIT.sonnet}\n`)
-  expect(boxOf(boardOf(w), 'agent-write').ungated).toBeNull()
+  await declare($, w, [unit('s1', 'sonnet', { context: ['/docs/a.md'] }), unit('s2', 'sonnet', { delegate: { workers: 2 }, budget: { minutes: 30 } })])
+  // a root with no delegate: refused with the unit named
+  await spawn($, 'Write the module', { name: 's1' })
+  expect(await spawn($, 'Check it', { parentAgentId: 'agent-write' })).toEqual({ deny: nestedOff('unit "s1"') })
+  // a delegating root: its worker is the lead type, and its nested worker starts
+  expect(await spawn($, 'Lead the work', { name: 's2' })).toEqual({ model: SONNET, agentId: 'agent-lead' })
+  expect(w.spawned.at(-1).subagentType).toBe(`flowestra:${LEAD_NAMES.sonnet}`)
+  expect(await spawn($, 'Check the module', { parentAgentId: 'agent-lead', prompt: brief('Check it.') })).toEqual({ model: SONNET, agentId: 'agent-check' })
+  const sent: string = w.spawned.at(-1).prompt
+  expect(sent.startsWith('Assignment (set by Flowestra; your brief follows)\nunit: s2 · task: task-1 · parent: agent agent-lead (unit s2)\n')).toBe(true)
+  expect(sent).toContain('\nbudget: 30 minutes (shared with unit s2; 30 minutes left)\n')
+  expect(sent.endsWith(`\n\n${brief('Check it.')}`)).toBe(true)
+  const nested = boxOf(boardOf(w), 'agent-check')
+  expect(nested.ungated).toBeNull()
+  expect(nested.unitId).toBeNull()
+  expect(nested.nestedUnder).toBe('task-1:s2')
+  expect(nested.level).toBe(2)
+  // only the two main-loop spawns have audit lines
+  expect(w.files[AUDIT_FILE]!.trim().split('\n')).toHaveLength(2)
 })
 
 test('gate health: session start clears it; /clear does not', async ($, on) => {
@@ -2316,10 +2344,10 @@ test('masking: a brief and a result holding a credential are journaled masked; t
   await start($)
   const audit = `write the module for ${FAKE_KEY} | sonnet | §1 step 3: one repo, written criteria | the tests the brief names`
   await declare($, w, [unit('s1', 'sonnet', { audit })])
-  await spawn($, 'Write the module', { name: 's1', prompt: `Deploy with key ${FAKE_KEY} now.` })
-  expect(w.spawned[0].prompt).toBe(`Deploy with key ${FAKE_KEY} now.`)
+  await spawn($, 'Write the module', { name: 's1', prompt: brief(`Deploy with key ${FAKE_KEY} now.`) })
+  expect(w.spawned[0].prompt).toBe(brief(`Deploy with key ${FAKE_KEY} now.`))
   const path = `${TASK1}/executing/${entryName(T0, 's1', 'agent-write')}.md`
-  expect(w.files[path]).toContain('\n## Brief\nDeploy with key [redacted:aws-key] now.\n')
+  expect(w.files[path]).toContain('\n## Brief\nTASK: Deploy with key [redacted:aws-key] now.\n')
   expect(w.files[path]!.split('\n## Brief\n')[1]).not.toContain(FAKE_KEY) // the header's audit field is outside storedEntryData's reach
   expect(w.files[AUDIT_FILE]).toContain(' | s1 | agent-write | write the module for [redacted:aws-key] | sonnet |')
   expect(w.files[AUDIT_FILE]).not.toContain(FAKE_KEY)
@@ -2336,9 +2364,9 @@ test('masking off: the brief and the audit line are stored as written', { option
   await start($)
   const audit = `write the module for ${FAKE_KEY} | sonnet | §1 step 3: one repo, written criteria | the tests the brief names`
   await declare($, w, [unit('s1', 'sonnet', { audit })])
-  await spawn($, 'Write the module', { name: 's1', prompt: `Deploy with key ${FAKE_KEY} now.` })
-  expect(w.spawned[0].prompt).toBe(`Deploy with key ${FAKE_KEY} now.`)
-  expect(w.files[`${TASK1}/executing/${entryName(T0, 's1', 'agent-write')}.md`]).toContain(`\n## Brief\nDeploy with key ${FAKE_KEY} now.\n`)
+  await spawn($, 'Write the module', { name: 's1', prompt: brief(`Deploy with key ${FAKE_KEY} now.`) })
+  expect(w.spawned[0].prompt).toBe(brief(`Deploy with key ${FAKE_KEY} now.`))
+  expect(w.files[`${TASK1}/executing/${entryName(T0, 's1', 'agent-write')}.md`]).toContain(`\n## Brief\nTASK: Deploy with key ${FAKE_KEY} now.\n`)
   expect(w.files[AUDIT_FILE]).toContain(` | s1 | agent-write | write the module for ${FAKE_KEY} | sonnet |`)
 })
 
@@ -2347,15 +2375,15 @@ test('journalContent index: the entry holds the placeholder; a later unit naming
   const clock = engine(on, w)
   await start($)
   await declare($, w, [unit('s1')])
-  await spawn($, 'One try', { name: 's1', prompt: 'the whole brief' })
-  expect(w.spawned[0].prompt).toBe('the whole brief')
+  await spawn($, 'One try', { name: 's1', prompt: brief('the whole brief') })
+  expect(w.spawned[0].prompt).toBe(brief('the whole brief'))
   await complete($, 'agent-one', 'answer', 'the whole answer')
   const path = `${TASK1}/executing/${entryName(T0, 's1', 'agent-one')}.md`
   expect(w.files[path]).toContain(`\n## Brief\n${NOT_STORED}\n## Result\n${NOT_STORED}`)
   expect(w.files[path]).not.toContain('the whole')
   await clock.advance(1000)
   await declare($, w, [unit('s3', 'sonnet', { context: ['task-1:s1'] })])
-  await spawn($, 'Use the result', { name: 's3', prompt: 'Go on.' })
+  await spawn($, 'Use the result', { name: 's3', prompt: brief('Go on.') })
   const prompt: string = w.spawned[1].prompt
   expect(prompt).toContain(`Context (inlined by the Agent Board from ${path}):\n# task-1 · s1 · Do s1\n`)
   expect(prompt).toContain(`\n## Result\n${NOT_STORED}`)
@@ -2422,14 +2450,14 @@ test('entries by file (F2): an entry whose shard line is lost is still found as 
   const clock = engine(on, w)
   await start($)
   await declare($, w, [unit('s1')])
-  await spawn($, 'One try', { name: 's1', prompt: 'first brief' })
+  await spawn($, 'One try', { name: 's1', prompt: brief('first brief') })
   const folder = `${TASK1}/executing`
   const path = `${folder}/${entryName(T0, 's1', 'agent-one')}.md`
   delete w.files[`${folder}/.shards/${SESSION}.tsv`] // the line is lost (a torn or lost shard write)
   expect(w.files[path]).toBeDefined()
   await clock.advance(1000)
   await declare($, w, [unit('s3', 'sonnet', { context: ['task-1:s1'] })])
-  const r: any = await spawn($, 'Use the result', { name: 's3', prompt: 'Go on.' })
+  const r: any = await spawn($, 'Use the result', { name: 's3', prompt: brief('Go on.') })
   expect(r.deny).toBeUndefined()
   expect(w.spawned[1].prompt).toContain(`Context (inlined by the Agent Board from ${path}):\n# task-1 · s1 · Do s1\n`)
   await complete($, 'agent-one', 'answer', 'first answer')
@@ -2465,7 +2493,7 @@ test('result parts: a result over the split size is written to its part files be
   const clock = engine(on, w)
   await start($)
   await declare($, w, [unit('s1')])
-  await spawn($, 'Write the module', { name: 's1', prompt: 'Build it.' })
+  await spawn($, 'Write the module', { name: 's1', prompt: brief('Build it.') })
   const path = `${TASK1}/executing/${entryName(T0, 's1', 'agent-write')}.md`
   const mark = w.fsWrites.length
   await clock.advance(1000)
@@ -2656,4 +2684,321 @@ test('a ui value stored under ui-2 reads as Board', async ($, on) => {
   expect(await ui.find({ key: 'tokens' })).toBeUndefined()
   expect(await ui.find({ key: 'still-flow' })).toBeDefined()
   await ui.unmount()
+})
+
+// ---------------------------------------------------------------- 0.18.0: execution discipline wiring (W5)
+
+const LEAD_SONNET = `flowestra:${LEAD_NAMES.sonnet}`
+const ASSIGNMENT_HEAD = 'Assignment (set by Flowestra; your brief follows)'
+
+test('0.18.0: a unit with delegate is spawned as its lead type; naming a lead type for a unit without delegate is refused (N0)', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await declare($, w, [unit('d1', 'sonnet', { delegate: { workers: 2 } }), unit('p1', 'sonnet')])
+  expect(await spawn($, 'Delegate worker', { name: 'd1' })).toEqual({ model: SONNET, agentId: 'agent-delegate' })
+  expect(w.spawned.at(-1).subagentType).toBe(LEAD_SONNET)
+  expect(boxOf(boardOf(w), 'agent-delegate').type).toBe(LEAD_SONNET)
+  const n0 = `Spawn refused: ${LEAD_SONNET} is only for a unit whose delegate field allows nested workers. Spawn flowestra:sonnet-worker; Flowestra starts the lead type itself when delegate is set.`
+  expect(await spawn($, 'Plain worker', { name: 'p1', subagentType: LEAD_SONNET })).toEqual({ deny: n0.replace(LEAD_SONNET, 'flowestra:sonnet-lead') })
+  // a unit without delegate keeps the worker type
+  await spawn($, 'Plain worker', { name: 'p1' })
+  expect(w.spawned.at(-1).subagentType).toBe(workerType('sonnet'))
+})
+
+test('0.18.0: a Flowestra worker brief missing sections is refused (G-SEC); an exempt type with a one-line prompt is not', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await declare($, w, [unit('s1')])
+  const refused: any = await spawn($, 'Write the module', { name: 's1', prompt: 'Build it.' })
+  expect(refused.deny).toBe(
+    'Spawn refused (policy §5): the brief has no TASK, SCOPE, ACCEPTANCE, CHECK and STOP WHEN section. Every brief states TASK, SCOPE, ACCEPTANCE (or TARGETS or DELIVERABLE), CHECK and STOP WHEN, each on a line of its own; workers see only the brief.',
+  )
+  expect(w.spawnCalls).toBe(0)
+  const exempt: any = await spawn($, 'Statusline run', { subagentType: 'statusline-setup', prompt: 'Set up my status line.' })
+  expect(exempt.deny).toBeUndefined()
+  expect(w.spawned.at(-1).prompt).toBe('Set up my status line.') // the 0.17.3 spawn, untouched
+})
+
+test('0.18.0: an identical brief while the first agent runs is refused (G-DUP) and counted in the noticed line', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await declare($, w, [unit('s1'), unit('s2')])
+  await spawn($, 'Write the module', { name: 's1', prompt: brief('same') })
+  const dup: any = await spawn($, 'Test the module', { name: 's2', prompt: brief('same') })
+  expect(dup.deny).toMatch(/^Spawn refused: this brief is identical to the one agent agent-write \(unit "s1"\) is running now\./)
+  const answer: any = await declare($, w, [])
+  expect(answer.result).toContain('noticed since your last board update: 1 duplicate spawn refused')
+  const again: any = await declare($, w, [])
+  expect(again.result).not.toContain('noticed since')
+})
+
+test('0.18.0: the Assignment block is prepended for a unit with check, resource, budget, investigate or delegate, and not for a plain unit', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await declare($, w, [unit('c1', 'sonnet', { check: 'targeted' }), unit('p1', 'sonnet')])
+  await spawn($, 'Check worker', { name: 'c1', prompt: brief('Run it.') })
+  const sent: string = w.spawned.at(-1).prompt
+  expect(sent.startsWith(`${ASSIGNMENT_HEAD}\nunit: c1 · task: task-1 · parent: orchestrator\n`)).toBe(true)
+  expect(sent).toContain('\ncheck: targeted: report its result exactly; never call it passed before it has finished\n')
+  expect(sent.endsWith(`\n\n${brief('Run it.')}`)).toBe(true)
+  await spawn($, 'Plain worker', { name: 'p1', prompt: brief('Do it.') })
+  expect(w.spawned.at(-1).prompt).toBe(brief('Do it.'))
+})
+
+test('0.18.0: the briefChars limit counts the Assignment block and the inlined context (G-LEN)', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  w.files['/docs/big.md'] = 'y'.repeat(2000)
+  await declare($, w, [unit('s1', 'sonnet', { context: ['/docs/big.md'] })])
+  const r: any = await spawn($, 'Write the module', { name: 's1', prompt: brief('z'.repeat(59_900)) })
+  expect(r.deny).toMatch(/^Spawn refused: the brief is \d+ characters with its context inlined; at most 60,000\./)
+})
+
+test('0.18.0: budget stop: a worker whose unit is past its minutes has its next tool call denied with the B1 text; the main loop is never stopped', async ($, on) => {
+  const w = world()
+  const clock = engine(on, w)
+  await start($)
+  await declare($, w, [unit('s1', 'sonnet', { budget: { minutes: 1 } })])
+  await spawn($, 'Write the module', { name: 's1' })
+  const ok: any = await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'agent-write' } as any)
+  expect(ok.result).toBe('ran')
+  await clock.advance(61_000)
+  const stopped: any = await $.tool.call({ tool: 'Bash', command: 'ls -la', agentId: 'agent-write' } as any)
+  expect(stopped).toEqual({ deny: 'Flowestra: unit "s1" is past its 1-minute budget. Stop now and return your report with STATUS: PARTIAL: what you established and what is unresolved.' })
+  const main: any = await $.tool.call({ tool: 'Bash', command: 'ls -la' } as any)
+  expect(main.result).toBe('ran')
+  const answer: any = await declare($, w, [])
+  expect(answer.result).toContain('noticed since your last board update: 1 tool call stopped past a budget')
+})
+
+/** A tool beneath the plugin that answers the next calls from `answers` (the last repeats) and counts its calls. */
+function mcpBeneath(on: any, tool: string, answers: any[]) {
+  const seen = { calls: 0 }
+  on('tool.call', { tool } as any, () => {
+    const a = answers[Math.min(seen.calls, answers.length - 1)]
+    seen.calls += 1
+    return a
+  })
+  return seen
+}
+
+test('0.18.0: an MCP read-only transport failure is retried after 500 ms and 2 s and recorded recovered; the result is the tool\'s own', async ($, on) => {
+  const w = world()
+  const seen = mcpBeneath(on, 'mcp__srv__ping', [
+    { result: 'x', text: 'fetch failed', isError: true, isReadOnly: true },
+    { result: 'x', text: 'fetch failed', isError: true, isReadOnly: true },
+    { result: 'pong', text: 'pong', isReadOnly: true },
+  ])
+  const clock = engine(on, w)
+  await start($)
+  const call = $.tool.call({ tool: 'mcp__srv__ping' } as any)
+  await clock.settle()
+  expect(seen.calls).toBe(1)
+  await clock.advance(500)
+  expect(seen.calls).toBe(2)
+  await clock.advance(2000)
+  const r: any = await call
+  expect(seen.calls).toBe(3)
+  expect(r.result).toBe('pong')
+  expect(r.context).toBeUndefined()
+  expect(w.files[AUDIT_FILE]).toMatch(/ \| mcp \| main \| mcp__srv__ping \| transport \| recovered \| attempts 3 \| /)
+})
+
+test('0.18.0: an MCP read-only transport failure that stays failed is returned as it is after the retries, with the guidance line once', async ($, on) => {
+  const w = world()
+  const seen = mcpBeneath(on, 'mcp__srv__ping', [{ result: 'x', text: 'fetch failed', isError: true, isReadOnly: true }])
+  const clock = engine(on, w)
+  await start($)
+  const call = $.tool.call({ tool: 'mcp__srv__ping' } as any)
+  await clock.settle()
+  await clock.advance(500)
+  await clock.advance(2000)
+  const r: any = await call
+  expect(seen.calls).toBe(3)
+  expect(r.isError).toBe(true)
+  expect(r.text).toBe('fetch failed')
+  expect(r.context).toEqual(['Flowestra: mcp__srv__ping failed (transport). The connection failed; retry once later, then report it.'])
+  expect(w.files[AUDIT_FILE]).toMatch(/ \| mcp \| main \| mcp__srv__ping \| transport \| failed \| attempts 3 \| fetch failed/)
+  const answer: any = await declare($, w, [])
+  expect(answer.result).toContain('noticed since your last board update: 1 MCP failure (transport 1)')
+})
+
+test('0.18.0: an MCP timeout of a call that is not read-only is not retried; the identical call is then denied once (M5)', async ($, on) => {
+  const w = world()
+  const seen = mcpBeneath(on, 'mcp__srv__save', [{ result: 'x', text: 'request timed out', isError: true }, { result: 'saved', text: 'saved' }])
+  engine(on, w)
+  await start($)
+  const first: any = await $.tool.call({ tool: 'mcp__srv__save', name: 'a' } as any)
+  expect(first.isError).toBe(true)
+  expect(seen.calls).toBe(1)
+  const second: any = await $.tool.call({ tool: 'mcp__srv__save', name: 'a' } as any)
+  expect(second.deny).toMatch(/^Flowestra: the identical call to mcp__srv__save timed out 0 s ago and may have taken effect\./)
+  expect(seen.calls).toBe(1)
+  // once denied, it may run again
+  const third: any = await $.tool.call({ tool: 'mcp__srv__save', name: 'a' } as any)
+  expect(third.result).toBe('saved')
+})
+
+test('0.18.0: a guard that throws lets the tool run and its result stand', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  w.hollowBoard = true // the guard reads the board for the agent's unit: this read breaks it
+  await start($)
+  const r: any = await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'agent-x' } as any)
+  expect(r.result).toBe('ran')
+  expect(r.deny).toBeUndefined()
+})
+
+test('0.18.0: AgentBoard refuses an update the board rules forbid (U1) and keeps the board', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await declare($, w, [unit('s1')])
+  const before = boardOf(w)
+  const r: any = await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, mark: { ghost: 'accepted' } } as any)
+  expect(r.deny).toBe('field "mark": unit "ghost" is not a unit of task "task-1"')
+  expect(boardOf(w)).toEqual(before)
+})
+
+test('0.18.0: AgentBoard answer lines: R1 a unit that became ready, O1 a changed objective', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await declare($, w, [{ id: 'a', label: 'Do a', wave: 1, declared: 'pending' }, unit('b', 'sonnet', { dependsOn: ['a'], wave: 2 })], { task: 'Build X', phase: 'design' })
+  const woke: any = await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, mark: { a: 'done' } } as any)
+  expect(woke.result.split('\n')[1]).toBe('ready: b')
+  // the objective is the task line when the phase first reaches executing; changing the task after that is told
+  await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, phase: 'executing' } as any)
+  const changed: any = await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, task: 'Build Y' } as any)
+  expect(changed.result.split('\n')[1]).toBe('objective changed after approval: it was "Build X"; tell the user if the approved objective changed')
+})
+
+test('0.18.0 (A5): attempts used up alone leave a finding open; the unit marked rejected settles it unresolved, and the next board answer says so once (F1)', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  const investigate = { finding: 'f1', question: 'why', value: 'high', stopWhen: 'found' }
+  await declare($, w, [unit('u1', 'sonnet', { investigate, budget: { minutes: 10, attempts: 1 } })], { findings: [{ id: 'f1', class: 'relevant', note: 'odd result' }] })
+  await spawn($, 'Probe it', { name: 'u1' })
+  await complete($, 'agent-probe', 'answer')
+  // (a) attempts used, no verdict: still open, no F1 line
+  expect(boardOf(w).findings?.find(f => f.id === 'f1')?.state).toBe('open')
+  const quiet: any = await declare($, w, [])
+  expect(quiet.result).not.toContain('finding f1 is now unresolved')
+  // (b) the orchestrator rejects the unit: unresolved, told once
+  const answer: any = await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, mark: { u1: 'rejected' } } as any)
+  expect(boardOf(w).findings?.find(f => f.id === 'f1')?.state).toBe('unresolved')
+  expect(answer.result).toContain('\nfinding f1 is now unresolved: unit "u1" spent its budget\n')
+  const again: any = await declare($, w, [])
+  expect(again.result).not.toContain('finding f1 is now unresolved')
+})
+
+test('0.18.0: the noticed line appears once and resets (a refused nested spawn is counted)', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await spawn($, 'Nested helper', { parentAgentId: 'agent-x' })
+  const first: any = await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, phase: 'design' } as any)
+  expect(first.result).toContain('noticed since your last board update: 1 nested spawn refused')
+  const second: any = await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, phase: 'executing' } as any)
+  expect(second.result).not.toContain('noticed since')
+})
+
+test('0.18.0: after a main-loop Agent call the ready units are told once as context', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await declare($, w, [unit('s1'), unit('s2')])
+  const first: any = await $.tool.call({ tool: 'Agent', subagent_type: workerType('sonnet'), prompt: 'go', description: 'Write it' } as any)
+  expect(first.context).toEqual(['Flowestra: ready to start now: s1, s2.'])
+  const second: any = await $.tool.call({ tool: 'Agent', subagent_type: workerType('sonnet'), prompt: 'go', description: 'Write more' } as any)
+  expect(second.context).toBeUndefined()
+  // a subagent's own Agent call is not told
+  await declare($, w, [unit('s3')])
+  const nested: any = await $.tool.call({ tool: 'Agent', subagent_type: workerType('sonnet'), prompt: 'go', description: 'Deeper', agentId: 'agent-x' } as any)
+  expect(nested.context).toBeUndefined()
+})
+
+test('0.18.0: a worker answer over 3,000 characters is counted as a long report with an audit line', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await work($, w, 'Long worker')
+  await complete($, 'agent-long', 'answer', 'word '.repeat(700))
+  expect(w.files[AUDIT_FILE]).toMatch(/ \| discipline \| agent-long \| long report \| 3500 characters/)
+  const answer: any = await declare($, w, [])
+  expect(answer.result).toContain('noticed since your last board update: 1 long report')
+})
+
+test('0.18.0: a main-loop answer that repeats the one before is told on the next tool result (C3, concise)', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  const text = Array.from({ length: 60 }, (_, i) => `word${i}`).join(' ')
+  await complete($, undefined, 'answer', text)
+  expect(((await $.tool.call({ tool: 'Bash', command: 'ls' } as any)) as any).context).toBeUndefined()
+  await complete($, undefined, 'answer', text)
+  const r: any = await $.tool.call({ tool: 'Bash', command: 'pwd' } as any)
+  expect(r.context).toEqual(['Flowestra: your last message repeated most of the one before it; report only what changed.'])
+  expect(((await $.tool.call({ tool: 'Bash', command: 'pwd2' } as any)) as any).context).toBeUndefined()
+})
+
+test('0.18.0: the discipline section follows the communication setting', { options: { communication: 'verbose' } }, async ($, on) => {
+  const { main } = await composeBoth($, on)
+  const section = main.find((s: any) => s.id === DISCIPLINE_ID)
+  expect(section.text).toContain('Communication (verbose): explain progress and reasoning as you go.')
+  expect(section.scope).toBe('session')
+})
+
+test('0.18.0: nestedDepth 2 lets a nested worker under a depth-2 unit start its own (level 3), and no deeper (N5)', { options: { nestedDepth: '2' } }, async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await declare($, w, [unit('s2', 'sonnet', { delegate: { workers: 3, depth: 2 } })])
+  await spawn($, 'Lead the work', { name: 's2' })
+  await spawn($, 'Inspect module', { parentAgentId: 'agent-lead' })
+  expect(boxOf(boardOf(w), 'agent-inspect').level).toBe(2)
+  const deeper: any = await spawn($, 'Probe deeper', { parentAgentId: 'agent-inspect' })
+  expect(deeper.deny).toBeUndefined()
+  expect(boxOf(boardOf(w), 'agent-probe').level).toBe(3)
+  // A12: the level-2 child may start the next level (lead type); the level-3 one is the plain worker
+  expect(w.spawned.at(-2).subagentType).toBe(`flowestra:${LEAD_NAMES.sonnet}`)
+  expect(w.spawned.at(-1).subagentType).toBe(workerType('sonnet'))
+  const beyond: any = await spawn($, 'Search beyond', { parentAgentId: 'agent-probe' })
+  expect(beyond.deny).toBe('Spawn refused: unit "s2" allows nested workers 2 level(s) below its worker, and this agent is at that depth. Do the work yourself.')
+})
+
+test('0.18.0: with the default nestedDepth a nested worker may not start its own (N5)', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await declare($, w, [unit('s2', 'sonnet', { delegate: { workers: 3, depth: 2 } })])
+  await spawn($, 'Lead the work', { name: 's2' })
+  await spawn($, 'Check module', { parentAgentId: 'agent-lead' })
+  const deeper: any = await spawn($, 'Check deeper', { parentAgentId: 'agent-check' })
+  expect(deeper.deny).toBe('Spawn refused: unit "s2" allows nested workers 1 level(s) below its worker, and this agent is at that depth. Do the work yourself.')
+})
+
+test('0.18.0 (A11): the Assignment block states the depth capped by the nestedDepth setting', { options: { nestedDepth: '2' } }, async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await declare($, w, [unit('s2', 'sonnet', { delegate: { workers: 3, depth: 3 } })])
+  await spawn($, 'Lead the work', { name: 's2' })
+  expect(w.spawned.at(-1).prompt).toContain('permitted: at most 3 nested worker(s) in all, 2 level(s) below you')
+})
+
+test('0.18.0 (A12): a haiku nested child is always the plain worker', { options: { nestedDepth: '3' } }, async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await declare($, w, [unit('s2', 'sonnet', { delegate: { workers: 3, depth: 3 } })])
+  await spawn($, 'Lead the work', { name: 's2' })
+  await spawn($, 'Locate things', { parentAgentId: 'agent-lead', subagentType: workerType('haiku') })
+  expect(w.spawned.at(-1).subagentType).toBe(workerType('haiku'))
 })

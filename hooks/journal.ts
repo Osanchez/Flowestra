@@ -3,7 +3,7 @@
 // id and file text comes in as an argument, and every result is a string or plain
 // data. register.tsx does the reading and writing; this file decides what is said.
 
-import type { Phase, TaskKind, TaskSlot, Tier, Unit, Verdict } from '../types'
+import type { Budget, CheckScope, Delegate, Finding, Investigate, Phase, TaskKind, TaskSlot, Tier, Unit, Verdict } from '../types'
 
 // ---------------------------------------------------------------- constants
 
@@ -527,6 +527,11 @@ export function stateMd(s: StateInput): string {
   const recent = s.recentEntries.slice(0, 5)
   if (recent.length === 0) lines.push('none')
   for (const p of recent) lines.push(p)
+  const findings = t.findings ?? []
+  if (findings.length > 0) {
+    lines.push('', 'findings:')
+    for (const f of findings) lines.push(`${f.id} | ${f.class} | ${f.state} | blocks ${f.blocks.join(',') || '-'} | ${f.note}`)
+  }
   return `${lines.join('\n')}\n`
 }
 
@@ -561,6 +566,61 @@ const KINDS: readonly TaskKind[] = [
 const VERDICTS: readonly Verdict[] = ['accepted', 'rejected']
 const DECLARED: readonly ('pending' | 'done' | 'failed')[] = ['pending', 'done', 'failed']
 
+const FINDING_CLASSES: readonly Finding['class'][] = ['blocking', 'relevant', 'deferred', 'unverified']
+const FINDING_STATES: readonly Finding['state'][] = ['open', 'resolved', 'unresolved']
+const CHECKS: readonly CheckScope[] = ['targeted', 'integration', 'full']
+const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v)
+
+function readBudget(v: unknown): Budget | null {
+  if (!isObj(v)) return null
+  const out: Budget = {}
+  for (const k of Object.keys(v)) {
+    const n = v[k]
+    if (k !== 'minutes' && k !== 'attempts' && k !== 'tokens') return null
+    if (!isInt(n)) return null
+    out[k] = n
+  }
+  return Object.keys(out).length === 0 ? null : out
+}
+
+function readInvestigate(v: unknown): Investigate | null {
+  if (!isObj(v)) return null
+  const { finding, question, value, stopWhen, criterion } = v
+  if (!isStr(finding) || !isStr(question) || !isStr(value) || !isStr(stopWhen)) return null
+  if (criterion !== undefined && !isStr(criterion)) return null
+  return criterion === undefined ? { finding, question, value, stopWhen } : { finding, question, value, stopWhen, criterion }
+}
+
+function readDelegate(v: unknown): Delegate | null {
+  if (!isObj(v) || !isInt(v['workers'])) return null
+  const depth = v['depth']
+  if (depth !== undefined && !isInt(depth)) return null
+  return depth === undefined ? { workers: v['workers'] } : { workers: v['workers'], depth }
+}
+
+function readFinding(v: unknown): Finding | null {
+  if (!isObj(v)) return null
+  const { id, class: cls, note, blocks, state, at } = v
+  if (!isStr(id) || !isStr(note) || typeof at !== 'number' || !Number.isFinite(at)) return null
+  if (!oneOf(cls, FINDING_CLASSES) || !oneOf(state, FINDING_STATES)) return null
+  if (!Array.isArray(blocks) || !blocks.every(isStr)) return null
+  const out: Finding = { id, class: cls, note, blocks: [...blocks], state, at }
+  const by = v['settledBy']
+  if (Array.isArray(by) && by.every(isStr)) out.settledBy = [...by]
+  return out
+}
+
+function readFindings(v: unknown): Finding[] | null {
+  if (!Array.isArray(v)) return null
+  const out: Finding[] = []
+  for (const f of v) {
+    const r = readFinding(f)
+    if (r === null) return null
+    out.push(r)
+  }
+  return out
+}
+
 function readUnit(v: unknown): Unit | null {
   if (!isObj(v)) return null
   const { id, label, wave, dependsOn, declared, tier, kind, audit, verdict, spec, context } = v
@@ -572,10 +632,21 @@ function readUnit(v: unknown): Unit | null {
   if (kind !== null && !oneOf(kind, KINDS)) return null
   if (!strOrNull(audit) || !strOrNull(spec)) return null
   if (verdict !== null && !oneOf(verdict, VERDICTS)) return null
-  return {
+  const unit: Unit = {
     id, label, wave, dependsOn: [...dependsOn], declared: declared as Unit['declared'],
     tier: tier as Tier | null, kind: kind as TaskKind | null, audit, verdict: verdict as Verdict | null, spec, context: [...context],
   }
+  // Optional 0.18.0 fields: kept when well formed, dropped (never the unit) when not.
+  if (oneOf(v['check'], CHECKS)) unit.check = v['check']
+  const resource = v['resource']
+  if (Array.isArray(resource) && resource.every(isStr)) unit.resource = [...resource]
+  const budget = readBudget(v['budget'])
+  if (budget !== null) unit.budget = budget
+  const investigate = readInvestigate(v['investigate'])
+  if (investigate !== null) unit.investigate = investigate
+  const delegate = readDelegate(v['delegate'])
+  if (delegate !== null) unit.delegate = delegate
+  return unit
 }
 
 function readSlot(v: unknown): TaskSlot | null {
@@ -591,7 +662,11 @@ function readSlot(v: unknown): TaskSlot | null {
     if (r === null) return null
     out.push(r)
   }
-  return { taskId, task, repo, phase: phase as Phase | null, wave, units: out, status, activeAt }
+  const slot: TaskSlot = { taskId, task, repo, phase: phase as Phase | null, wave, units: out, status, activeAt }
+  const findings = readFindings(v['findings'])
+  if (findings !== null) slot.findings = findings
+  if (strOrNull(v['objective']) && v['objective'] !== undefined) slot.objective = v['objective']
+  return slot
 }
 
 function readState(text: string): Record<string, unknown> | null {

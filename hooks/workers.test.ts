@@ -3,11 +3,15 @@ import { describe, expect, test } from 'claude-code/testing'
 import { ALL_ON } from './models'
 import { BLOCKED_RULE, HAIKU_SCHEMA, OPUS_SCHEMA_NOTE, SONNET_SCHEMA } from './policy'
 import {
+  LEAD_NAMES,
   OPUS_DISALLOWED,
   PLUGIN_NAME,
   WORKER_DESCRIPTIONS,
   WORKER_NAMES,
+  WORKER_COMM,
   WORKER_TOOLS,
+  isLeadType,
+  leadPrompt,
   tierOfWorkerType,
   workerPrompt,
   workerSpecs,
@@ -191,5 +195,61 @@ describe('workerSpecs with models', () => {
   test('unavailable tiers are left out', () => {
     expect(workerSpecs({ opus: null, sonnet: null, haiku: 'haiku' }).map(s => s.name)).toEqual(['haiku-worker'])
     expect(workerSpecs({ opus: null, sonnet: null, haiku: null })).toEqual([])
+  })
+})
+
+describe('0.18.0 communication and lead types', () => {
+  test('workerPrompt without comm is the three parts; with comm a fourth per mode', () => {
+    expect(workerPrompt('sonnet', undefined)).toBe(workerPrompt('sonnet'))
+    for (const tier of ['haiku', 'sonnet', 'opus'] as const) {
+      const base = workerPrompt(tier)
+      expect(workerPrompt(tier, 'concise')).toBe(`${base}\n\n${WORKER_COMM.concise}`)
+      expect(workerPrompt(tier, 'normal')).toBe(`${base}\n\nNever shorten a critical error, a safety issue or an unresolved correctness concern.`)
+      expect(workerPrompt(tier, 'verbose')).toBe(workerPrompt(tier, 'normal'))
+    }
+  })
+  test('the concise worker line is at most 400 characters', () => {
+    expect(WORKER_COMM.concise.length).toBeLessThanOrEqual(400)
+  })
+  test('lead names, types and tiers', () => {
+    expect(LEAD_NAMES).toEqual({ sonnet: 'sonnet-lead', opus: 'opus-lead' })
+    expect(isLeadType('flowestra:sonnet-lead')).toBe(true)
+    expect(isLeadType('flowestra:opus-lead')).toBe(true)
+    expect(isLeadType('flowestra:haiku-lead')).toBe(false)
+    expect(isLeadType('sonnet-lead')).toBe(false)
+    expect(isLeadType('flowestra:sonnet-worker')).toBe(false)
+    expect(tierOfWorkerType('flowestra:sonnet-lead')).toBe('sonnet')
+    expect(tierOfWorkerType('flowestra:opus-lead')).toBe('opus')
+    expect(tierOfWorkerType('flowestra:haiku-lead')).toBe(null)
+  })
+  test('leadPrompt swaps the intro', () => {
+    const p = leadPrompt('sonnet')
+    expect(p.startsWith('You are the Sonnet lead worker of an orchestrator (sonnet tier of its Model Routing Policy).')).toBe(true)
+    expect(p).toContain('You may start nested workers only as the Assignment block of your brief allows')
+    expect(p).not.toContain('you do not delegate')
+    expect(p).toContain(`Rule: ${BLOCKED_RULE}`)
+    expect(p).toContain(SONNET_SCHEMA)
+    expect(leadPrompt('opus')).toContain(OPUS_SCHEMA_NOTE)
+    expect(leadPrompt('opus', 'concise').endsWith(WORKER_COMM.concise)).toBe(true)
+  })
+  test('lead specs follow the worker specs and carry the right tools', () => {
+    const specs = workerSpecs(ALL_ON, 'concise')
+    expect(specs.map(s => s.name)).toEqual(['haiku-worker', 'sonnet-worker', 'opus-worker', 'sonnet-lead', 'opus-lead'])
+    const sl = specs[3]!
+    const ol = specs[4]!
+    expect([...(sl.tools ?? [])]).toEqual([...WORKER_TOOLS.sonnet, 'Agent'])
+    expect(ol.tools).toBeUndefined()
+    expect([...(ol.disallowedTools ?? [])]).toEqual(['Workflow'])
+    expect(sl.model).toBe('sonnet')
+    expect(ol.model).toBe('opus')
+    expect(sl.description).toBe('Started by Flowestra for a sonnet unit whose delegate field allows nested workers; never named in a call.')
+    for (const s of specs.slice(3)) expect((s.description ?? '').length).toBeLessThanOrEqual(120)
+    expect(sl.prompt).toBe(leadPrompt('sonnet', 'concise'))
+    expect(specs[1]!.prompt).toBe(workerPrompt('sonnet', 'concise'))
+  })
+  test('lead specs only for tiers whose model is on', () => {
+    expect(workerSpecs({ haiku: 'haiku', sonnet: null, opus: 'opus' }, 'normal').map(s => s.name)).toEqual(['haiku-worker', 'opus-worker', 'opus-lead'])
+    expect(workerSpecs({ haiku: 'haiku', sonnet: 'sonnet', opus: null }, 'normal').map(s => s.name)).toEqual(['haiku-worker', 'sonnet-worker', 'sonnet-lead'])
+    expect(workerSpecs({ haiku: null, sonnet: null, opus: null }, 'normal')).toEqual([])
   })
 })

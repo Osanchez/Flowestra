@@ -16,7 +16,7 @@
 
 import type { EngineInterface, PromptComposeSection } from 'claude-code'
 
-import type { Phase, TaskKind, Tier, Unit, Verdict } from '../types'
+import type { Budget, CheckScope, Delegate, FindingClass, FindingState, Investigate, Phase, TaskKind, Tier, Unit, Verdict } from '../types'
 import {
   AUDIT_MAX_CHARS,
   KINDS_BY_TIER,
@@ -28,6 +28,8 @@ import {
   VERDICTS,
   auditParts,
 } from './policy'
+import { disciplineSection } from './comms'
+import type { CommMode } from './comms'
 import { labelKey } from './state'
 import { workflowSection } from './workflow'
 import type { WorkflowMode } from './workflow'
@@ -38,6 +40,11 @@ export { POLICY_SECTION_ID, ROUTING_POLICY_SECTION } from './policy'
 // The update the tool accepts
 // ---------------------------------------------------------------------------
 
+// One finding as a call gives it: only `id` is certain; the rest is merged into a known finding
+// (or required of a new one by the update-time rules).
+export type FindingPatch = { id: string; class?: FindingClass; note?: string; blocks?: string[]; state?: FindingState }
+export type MarkValue = 'accepted' | 'rejected' | 'pending' | 'done' | 'failed'
+
 export type BoardUpdate = {
   taskId?: string
   repo?: string
@@ -46,6 +53,8 @@ export type BoardUpdate = {
   phase?: Phase
   wave?: number
   units?: Unit[]
+  findings?: FindingPatch[]
+  mark?: Record<string, MarkValue>
 }
 
 export type ParseResult =
@@ -71,8 +80,17 @@ export const CONTEXT_ITEM_MAX_CHARS = 500
 export const REPO_MAX_CHARS = 500
 const TASK_ID_PATTERN = /^[a-z0-9][a-z0-9-]{1,31}$/
 
-const UPDATE_FIELDS = ['task', 'taskId', 'repo', 'close', 'phase', 'wave', 'units'] as const
-const UNIT_FIELDS = ['id', 'label', 'wave', 'dependsOn', 'declared', 'tier', 'kind', 'audit', 'verdict', 'spec', 'context'] as const
+const UPDATE_FIELDS = ['task', 'taskId', 'repo', 'close', 'phase', 'wave', 'units', 'findings', 'mark'] as const
+const UNIT_FIELDS = ['id', 'label', 'wave', 'dependsOn', 'declared', 'tier', 'kind', 'audit', 'verdict', 'spec', 'context', 'check', 'resource', 'budget', 'investigate', 'delegate'] as const
+const CHECK_SCOPES: readonly CheckScope[] = ['targeted', 'integration', 'full']
+const FINDING_CLASSES: readonly FindingClass[] = ['blocking', 'relevant', 'deferred', 'unverified']
+const FINDING_STATES: readonly FindingState[] = ['open', 'resolved', 'unresolved']
+const MARK_VALUES: readonly MarkValue[] = ['accepted', 'rejected', 'pending', 'done', 'failed']
+const FINDING_FIELDS = ['id', 'class', 'note', 'blocks', 'state'] as const
+const NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/
+const FINDINGS_MAX = 20
+const MARK_MAX = 50
+const TEXT_MAX_CHARS = 200
 // Every task type, in tier order (the opus list holds them all).
 const ALL_KINDS: readonly TaskKind[] = KINDS_BY_TIER.opus
 const RETIRED_HAIKU_KINDS: readonly TaskKind[] = ['execute', 'edit']
@@ -113,6 +131,109 @@ function isWave(value: unknown): value is number {
 
 function wordCount(text: string): number {
   return text.split(/\s+/).filter(word => word.length > 0).length
+}
+
+function isIntegerIn(value: unknown, min: number, max: number): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max
+}
+
+type ExtrasParse = { ok: true; fields: Partial<Unit> } | { ok: false; reason: string }
+
+// check, resource, budget, investigate and delegate of one unit, in the order the refusals are checked;
+// a key is set only when the call gave it. budget, investigate and delegate are for tier units only
+// (the caller refuses them on a unit with no tier before it gets here).
+function parseUnitExtras(raw: Record<string, unknown>, where: string, tier: Tier | null): ExtrasParse {
+  const given = (value: unknown): boolean => value !== undefined && value !== null
+  const fields: Partial<Unit> = {}
+
+  if (given(raw.check)) {
+    const v = raw.check
+    if (typeof v !== 'string' || !(CHECK_SCOPES as readonly string[]).includes(v)) {
+      return { ok: false, reason: `${where}field "check" must be one of ${CHECK_SCOPES.join(', ')}, got ${describeValue(v)}` }
+    }
+    fields.check = v as CheckScope
+  }
+
+  if (given(raw.resource)) {
+    const v = raw.resource
+    const bad = `${where}field "resource" must be an array of 1 to 4 resource names (a-z, 0-9 and "-", at most 32 characters), got ${describeValue(v)}`
+    if (!Array.isArray(v) || v.length < 1 || v.length > 4) return { ok: false, reason: bad }
+    const names: string[] = []
+    for (const item of v as unknown[]) {
+      if (typeof item !== 'string' || !NAME_PATTERN.test(item.trim())) return { ok: false, reason: bad }
+      const name = item.trim()
+      if (names.includes(name)) return { ok: false, reason: `${where}field "resource" names "${name}" twice` }
+      names.push(name)
+    }
+    fields.resource = names
+  }
+
+  if (tier === null) return { ok: true, fields }
+
+  if (given(raw.budget)) {
+    const v = raw.budget
+    const bad = `${where}field "budget" must be an object with any of minutes (1 to 480), attempts (1 to 5) and tokens (1000 to 5000000), got ${describeValue(v)}`
+    if (!isPlainObject(v)) return { ok: false, reason: bad }
+    const keys = Object.keys(v)
+    if (keys.length === 0 || keys.some(key => key !== 'minutes' && key !== 'attempts' && key !== 'tokens')) return { ok: false, reason: bad }
+    const budget: Budget = {}
+    if (v.minutes !== undefined) {
+      if (!isIntegerIn(v.minutes, 1, 480)) return { ok: false, reason: bad }
+      budget.minutes = v.minutes
+    }
+    if (v.attempts !== undefined) {
+      if (!isIntegerIn(v.attempts, 1, 5)) return { ok: false, reason: bad }
+      budget.attempts = v.attempts
+    }
+    if (v.tokens !== undefined) {
+      if (!isIntegerIn(v.tokens, 1000, 5000000)) return { ok: false, reason: bad }
+      budget.tokens = v.tokens
+    }
+    fields.budget = budget
+  }
+
+  if (given(raw.investigate)) {
+    const v = raw.investigate
+    const bad = `${where}field "investigate" must be an object with finding, question, value and stopWhen (each at most 200 characters) and optionally criterion, got ${describeValue(v)}`
+    if (!isPlainObject(v)) return { ok: false, reason: bad }
+    if (Object.keys(v).some(key => !['finding', 'question', 'value', 'stopWhen', 'criterion'].includes(key))) return { ok: false, reason: bad }
+    const text = (x: unknown): string | null =>
+      typeof x === 'string' && x.trim().length >= 1 && x.trim().length <= TEXT_MAX_CHARS ? x.trim() : null
+    const finding = typeof v.finding === 'string' && NAME_PATTERN.test(v.finding.trim()) ? v.finding.trim() : null
+    const question = text(v.question)
+    const value = text(v.value)
+    const stopWhen = text(v.stopWhen)
+    if (finding === null || question === null || value === null || stopWhen === null) return { ok: false, reason: bad }
+    const investigate: Investigate = { finding, question, value, stopWhen }
+    if (v.criterion !== undefined) {
+      const criterion = text(v.criterion)
+      if (criterion === null) return { ok: false, reason: bad }
+      investigate.criterion = criterion
+    }
+    if (fields.budget?.minutes === undefined || fields.budget.attempts === undefined) {
+      return { ok: false, reason: `${where}an investigation needs "budget" with both minutes and attempts (requirement: a maximum duration and maximum attempts)` }
+    }
+    fields.investigate = investigate
+  }
+
+  if (given(raw.delegate)) {
+    const v = raw.delegate
+    const bad = `${where}field "delegate" must be an object with workers (1 to 8) and optionally depth (1 to 3), got ${describeValue(v)}`
+    if (!isPlainObject(v)) return { ok: false, reason: bad }
+    if (Object.keys(v).some(key => key !== 'workers' && key !== 'depth')) return { ok: false, reason: bad }
+    if (!isIntegerIn(v.workers, 1, 8)) return { ok: false, reason: bad }
+    const delegate: Delegate = { workers: v.workers }
+    if (v.depth !== undefined) {
+      if (!isIntegerIn(v.depth, 1, 3)) return { ok: false, reason: bad }
+      delegate.depth = v.depth
+    }
+    if (tier === 'haiku') {
+      return { ok: false, reason: `${where}a haiku unit cannot delegate; give delegate only to a sonnet or opus unit` }
+    }
+    fields.delegate = delegate
+  }
+
+  return { ok: true, fields }
 }
 
 type UnitParse = { ok: true; unit: Unit } | { ok: false; reason: string }
@@ -178,7 +299,7 @@ function parseUnit(raw: unknown, index: number): UnitParse {
   const given = (value: unknown): boolean => value !== undefined && value !== null
 
   if (!given(raw.tier)) {
-    for (const field of ['kind', 'audit', 'verdict', 'spec', 'context'] as const) {
+    for (const field of ['kind', 'audit', 'verdict', 'spec', 'context', 'budget', 'investigate', 'delegate'] as const) {
       if (given(raw[field])) {
         return { ok: false, reason: `${where}field "${field}" is only for a unit with a tier` }
       }
@@ -186,7 +307,9 @@ function parseUnit(raw: unknown, index: number): UnitParse {
     if (declared === null) {
       return { ok: false, reason: `${where}a unit a worker carries out needs "tier", "kind" and "audit" (policy §9); a unit you carry out yourself needs "declared"` }
     }
-    return { ok: true, unit: { id, label, wave, dependsOn, declared, tier: null, kind: null, audit: null, verdict: null, spec: null, context: [] } }
+    const bareExtras = parseUnitExtras(raw, where, null)
+    if (!bareExtras.ok) return bareExtras
+    return { ok: true, unit: { id, label, wave, dependsOn, declared, tier: null, kind: null, audit: null, verdict: null, spec: null, context: [], ...bareExtras.fields } }
   }
 
   const rawTier = raw.tier
@@ -270,7 +393,9 @@ function parseUnit(raw: unknown, index: number): UnitParse {
     context = items
   }
 
-  return { ok: true, unit: { id, label, wave, dependsOn, declared, tier, kind, audit, verdict, spec, context } }
+  const extras = parseUnitExtras(raw, where, tier)
+  if (!extras.ok) return extras
+  return { ok: true, unit: { id, label, wave, dependsOn, declared, tier, kind, audit, verdict, spec, context, ...extras.fields } }
 }
 
 // The first dependency cycle found, as a path that ends where it started, or null.
@@ -338,6 +463,94 @@ function parseUnits(raw: unknown): { ok: true; units: Unit[] } | { ok: false; re
     return { ok: false, reason: `field "units": dependency cycle ${cycle.map(id => `"${id}"`).join(' -> ')}; dependencies must not loop` }
   }
   return { ok: true, units }
+}
+
+function parseFindings(raw: unknown): { ok: true; findings: FindingPatch[] } | { ok: false; reason: string } {
+  if (!Array.isArray(raw) || raw.length > FINDINGS_MAX) {
+    return { ok: false, reason: `field "findings" must be an array of at most ${FINDINGS_MAX} findings, got ${describeValue(raw)}` }
+  }
+  const given = (value: unknown): boolean => value !== undefined && value !== null
+  const out: FindingPatch[] = []
+  const firstIndex = new Map<string, number>()
+  for (let i = 0; i < raw.length; i++) {
+    const item: unknown = raw[i]
+    const idValue = isPlainObject(item) ? item.id : item
+    if (typeof idValue !== 'string' || !NAME_PATTERN.test(idValue.trim())) {
+      return { ok: false, reason: `findings[${i}]: field "id" must be 1 to 32 characters of a-z, 0-9 and "-", starting with a letter or digit, got ${describeValue(idValue)}` }
+    }
+    const raw1 = item as Record<string, unknown>
+    const id = idValue.trim()
+    const where = `finding "${id}" (findings[${i}]): `
+    for (const key of Object.keys(raw1)) {
+      if (!(FINDING_FIELDS as readonly string[]).includes(key)) {
+        return { ok: false, reason: unknownFieldReason(where, key, FINDING_FIELDS) }
+      }
+    }
+    const patch: FindingPatch = { id }
+    if (given(raw1.class)) {
+      const v = raw1.class
+      if (typeof v !== 'string' || !(FINDING_CLASSES as readonly string[]).includes(v)) {
+        return { ok: false, reason: `${where}field "class" must be one of ${FINDING_CLASSES.join(', ')}, got ${describeValue(v)}` }
+      }
+      patch.class = v as FindingClass
+    }
+    if (given(raw1.note)) {
+      const v = raw1.note
+      if (typeof v !== 'string' || v.trim().length < 1 || v.trim().length > TEXT_MAX_CHARS) {
+        return { ok: false, reason: `${where}field "note" must be a non-empty string of at most ${TEXT_MAX_CHARS} characters, got ${describeValue(v)}` }
+      }
+      patch.note = v.trim()
+    }
+    if (given(raw1.blocks)) {
+      const v = raw1.blocks
+      const units: string[] = []
+      if (Array.isArray(v) && v.length > 0) {
+        for (const unitId of v as unknown[]) {
+          if (typeof unitId === 'string' && unitId.trim().length > 0) units.push(unitId.trim())
+        }
+      }
+      if (!Array.isArray(v) || v.length === 0 || units.length !== v.length) {
+        return { ok: false, reason: `${where}field "blocks" must be a non-empty array of unit ids, got ${describeValue(v)}` }
+      }
+      patch.blocks = units
+    }
+    if (patch.class !== undefined) {
+      if (patch.class !== 'blocking' && patch.blocks !== undefined) {
+        return { ok: false, reason: `${where}field "blocks" is only for a blocking finding` }
+      }
+      if (patch.class === 'blocking' && patch.blocks === undefined) {
+        return { ok: false, reason: `${where}a blocking finding needs "blocks", the unit ids it holds` }
+      }
+    }
+    if (given(raw1.state)) {
+      const v = raw1.state
+      if (typeof v !== 'string' || !(FINDING_STATES as readonly string[]).includes(v)) {
+        return { ok: false, reason: `${where}field "state" must be one of ${FINDING_STATES.join(', ')}, got ${describeValue(v)}` }
+      }
+      patch.state = v as FindingState
+    }
+    const earlier = firstIndex.get(id)
+    if (earlier !== undefined) {
+      return { ok: false, reason: `${where}field "id" repeats findings[${earlier}]` }
+    }
+    firstIndex.set(id, i)
+    out.push(patch)
+  }
+  return { ok: true, findings: out }
+}
+
+function parseMark(raw: unknown): { ok: true; mark: Record<string, MarkValue> } | { ok: false; reason: string } {
+  const bad = { ok: false as const, reason: `field "mark" must be an object of 1 to ${MARK_MAX} entries {unit id: accepted, rejected, pending, done or failed}, got ${describeValue(raw)}` }
+  if (!isPlainObject(raw)) return bad
+  const entries = Object.entries(raw)
+  if (entries.length < 1 || entries.length > MARK_MAX) return bad
+  const mark: Record<string, MarkValue> = {}
+  for (const [key, value] of entries) {
+    const id = key.trim()
+    if (id.length === 0 || typeof value !== 'string' || !(MARK_VALUES as readonly string[]).includes(value)) return bad
+    mark[id] = value as MarkValue
+  }
+  return { ok: true, mark }
 }
 
 /**
@@ -419,6 +632,18 @@ export function parseBoardUpdate(input: unknown): ParseResult {
     update.units = parsed.units
   }
 
+  if (input.findings !== undefined) {
+    const parsed = parseFindings(input.findings)
+    if (!parsed.ok) return parsed
+    update.findings = parsed.findings
+  }
+
+  if (input.mark !== undefined) {
+    const parsed = parseMark(input.mark)
+    if (!parsed.ok) return parsed
+    update.mark = parsed.mark
+  }
+
   return { ok: true, update }
 }
 
@@ -437,6 +662,11 @@ export function summarizeUpdate(update: BoardUpdate): string {
     const tierNote = byTier.length > 0 ? ` (${byTier.map(entry => `${entry.n} ${entry.tier}`).join(', ')})` : ''
     parts.push(`${count} unit${count === 1 ? '' : 's'}${tierNote}`)
   }
+  if (update.findings !== undefined) {
+    const count = update.findings.length
+    parts.push(`${count} finding${count === 1 ? '' : 's'}`)
+  }
+  if (update.mark !== undefined) parts.push(`${Object.keys(update.mark).length} marked`)
   return `board updated: ${parts.join(', ')}`
 }
 
@@ -463,7 +693,9 @@ export const BOARD_TOOL_DESCRIPTION = [
   '- close: true closes the active task.',
   `- phase: one of ${PHASES.join(', ')}.`,
   '- wave: the wave of workers now running or about to start, an integer from 1.',
-  '- units: the FULL list of work units (it replaces the previous list). Each unit: id (unique; give the Agent call that carries it out a `name` equal to this id, or, where the Agent tool takes no name, a description equal to the unit\'s label), label (1 to 4 words), wave (integer from 1), dependsOn (ids of units in this same list that must finish first; never the unit itself, no cycles; default []), declared (pending, done or failed: only for a unit you carry out yourself, which has no tier), and for a unit a worker carries out: tier (opus, sonnet or haiku: what the Model Routing Policy\'s §1 selected), kind (the task type; haiku: locate, extract or inventory; sonnet: those and execute, edit, implement, tests, fix, explore, summarize, review or docs; opus: any of those, design or debug), audit (the policy §9 line "<task> | <tier> | <§1 step and conditions that selected it> | <what catches an error>", its tier part naming the unit\'s tier), verdict (optional: accepted or rejected, sent once you have checked its output, policy §7), spec (optional: the path of the approved spec the unit builds from) and context (optional: up to 8 things the worker is given, each an absolute path, optionally with "#heading", or "<task-id>:<unit-id>" for that unit\'s newest journal entry; their text is placed in the worker\'s brief).',
+  '- units: the FULL list of work units (it replaces the previous list). Each unit: id (unique; give the Agent call that carries it out a `name` equal to this id, or, where the Agent tool takes no name, a description equal to the unit\'s label), label (1 to 4 words), wave (integer from 1), dependsOn (ids of units in this same list that must finish first; never the unit itself, no cycles; default []), declared (pending, done or failed: only for a unit you carry out yourself, which has no tier), and for a unit a worker carries out: tier (opus, sonnet or haiku: what the Model Routing Policy\'s §1 selected), kind (the task type; haiku: locate, extract or inventory; sonnet: those and execute, edit, implement, tests, fix, explore, summarize, review or docs; opus: any of those, design or debug), audit (the policy §9 line "<task> | <tier> | <§1 step and conditions that selected it> | <what catches an error>", its tier part naming the unit\'s tier), verdict (optional: accepted or rejected, sent once you have checked its output, policy §7), spec (optional: the path of the approved spec the unit builds from) and context (optional: up to 8 things the worker is given, each an absolute path, optionally with "#heading", or "<task-id>:<unit-id>" for that unit\'s newest journal entry; their text is placed in the worker\'s brief). Optional on any unit: check (targeted, integration or full: it validates) and resource (exclusive resources it holds while running); with a tier: budget ({minutes, attempts, tokens}), investigate ({finding, question, value, stopWhen, criterion}: needs budget minutes and attempts) and delegate ({workers, depth}, sonnet or opus: lets its worker start nested workers, off without it).',
+  '- findings: findings of the task to record or change, matched by id: class (blocking, relevant, deferred or unverified), note, blocks (blocking only: the unit ids it holds) and state (open, resolved or unresolved; default open).',
+  '- mark: {unit id: accepted or rejected, or for your own unit pending, done or failed}: sets verdicts and states without resending units.',
   'A unit a worker carries out with no tier, no kind or no complete audit line is refused; a unit you carry out yourself has no tier and takes declared instead. A unit that uses another unit\'s results names it in its dependsOn.',
   'Running, blocked, done and token counts are measured by the board from the agents themselves: never send token counts or any other field.',
   'Invalid input is refused with the reason and the board keeps its previous value.',
@@ -483,7 +715,7 @@ export const BOARD_TOOL_SCHEMA: Record<string, unknown> = {
     taskId: {
       type: 'string',
       pattern: '^\\s*[a-z0-9][a-z0-9-]{1,31}\\s*$',
-      description: 'The task (workstream) this update is about: a short fixed id, 2 to 32 characters of a-z, 0-9 and "-". An id that is not open opens a task; an open id switches to it.',
+      description: 'The task this update is about: 2 to 32 characters of a-z, 0-9 and "-". An id not open opens a task; an open id switches to it.',
     },
     repo: {
       type: 'string',
@@ -517,7 +749,7 @@ export const BOARD_TOOL_SCHEMA: Record<string, unknown> = {
           id: {
             type: 'string',
             minLength: 1,
-            description: 'Unique id; the Agent call that carries out this unit uses it as its `name` (or, with no name, the unit\'s label as its description).',
+            description: 'Unique id; the Agent call that carries out this unit is named with it (or described with its label).',
           },
           label: {
             type: 'string',
@@ -538,7 +770,7 @@ export const BOARD_TOOL_SCHEMA: Record<string, unknown> = {
           tier: {
             type: ['string', 'null'],
             enum: [...TIERS, null],
-            description: 'The tier the Model Routing Policy\'s §1 selected, for a unit a worker carries out; left out for a unit you carry out yourself.',
+            description: 'The tier policy §1 selected, for a unit a worker carries out; left out for your own unit.',
           },
           kind: {
             type: ['string', 'null'],
@@ -553,7 +785,7 @@ export const BOARD_TOOL_SCHEMA: Record<string, unknown> = {
           verdict: {
             type: ['string', 'null'],
             enum: [...VERDICTS, null],
-            description: 'With a tier: set once you have checked the worker\'s output (policy §7); a rejection is a failure (policy §8).',
+            description: 'With a tier: set once you have checked the output (policy §7); a rejection is a failure (§8).',
           },
           spec: {
             type: ['string', 'null'],
@@ -565,10 +797,68 @@ export const BOARD_TOOL_SCHEMA: Record<string, unknown> = {
             type: 'array',
             maxItems: CONTEXT_MAX_ITEMS,
             items: { type: 'string', minLength: 1, maxLength: CONTEXT_ITEM_MAX_CHARS },
-            description: 'With a tier: up to 8 things the worker is given, each an absolute path (optionally with "#heading") or "<task-id>:<unit-id>" for that unit\'s newest journal entry; their text is placed in the worker\'s brief.',
+            description: 'With a tier: up to 8 things for the worker\'s brief: an absolute path (optionally "#heading") or "<task-id>:<unit-id>".',
+          },
+          check: { type: ['string', 'null'], enum: [...CHECK_SCOPES, null] },
+          resource: {
+            type: 'array',
+            maxItems: 4,
+            items: { type: 'string', pattern: '^\\s*[a-z0-9][a-z0-9-]{0,31}\\s*$' },
+          },
+          budget: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              minutes: { type: 'integer', minimum: 1, maximum: 480 },
+              attempts: { type: 'integer', minimum: 1, maximum: 5 },
+              tokens: { type: 'integer', minimum: 1000, maximum: 5000000 },
+            },
+          },
+          investigate: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['finding', 'question', 'value', 'stopWhen'],
+            properties: {
+              finding: { type: 'string', pattern: '^\\s*[a-z0-9][a-z0-9-]{0,31}\\s*$' },
+              question: { type: 'string', minLength: 1, maxLength: TEXT_MAX_CHARS },
+              value: { type: 'string', minLength: 1, maxLength: TEXT_MAX_CHARS },
+              stopWhen: { type: 'string', minLength: 1, maxLength: TEXT_MAX_CHARS },
+              criterion: { type: 'string', minLength: 1, maxLength: TEXT_MAX_CHARS },
+            },
+          },
+          delegate: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['workers'],
+            properties: {
+              workers: { type: 'integer', minimum: 1, maximum: 8 },
+              depth: { type: 'integer', minimum: 1, maximum: 3 },
+            },
           },
         },
       },
+    },
+    findings: {
+      type: 'array',
+      maxItems: FINDINGS_MAX,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['id'],
+        properties: {
+          id: { type: 'string', pattern: '^\\s*[a-z0-9][a-z0-9-]{0,31}\\s*$' },
+          class: { type: 'string', enum: [...FINDING_CLASSES] },
+          note: { type: 'string', minLength: 1, maxLength: TEXT_MAX_CHARS },
+          blocks: { type: 'array', items: { type: 'string', minLength: 1 } },
+          state: { type: 'string', enum: [...FINDING_STATES] },
+        },
+      },
+    },
+    mark: {
+      type: 'object',
+      minProperties: 1,
+      maxProperties: MARK_MAX,
+      additionalProperties: { type: 'string', enum: [...MARK_VALUES] },
     },
   },
 }
@@ -627,7 +917,7 @@ export const BOARD_PROMPT_SECTION: PromptComposeSection = {
 /**
  * The sections with the mod's sections added after them, in this order: the
  * orchestrator workflow's (none for mode `off`), the board's, the Model
- * Routing Policy's. Each is added only if no section with its id is there
+ * Routing Policy's, then (when `comm` is given) the discipline section. Each is added only if no section with its id is there
  * already (a present one is never replaced); the same list (unchanged) when
  * nothing is added. The input is not mutated. Pure.
  */
@@ -635,9 +925,10 @@ export function withFlowestraSections(
   sections: readonly PromptComposeSection[],
   mode: WorkflowMode,
   note = '',
+  comm?: CommMode,
 ): readonly PromptComposeSection[] {
   const added: PromptComposeSection[] = []
-  const wanted = [workflowSection(mode), BOARD_PROMPT_SECTION, routingPolicySection(note)]
+  const wanted = [workflowSection(mode), BOARD_PROMPT_SECTION, routingPolicySection(note), comm ? disciplineSection(comm) : null]
   for (const section of wanted) {
     if (section !== null && !sections.some(existing => existing.id === section.id)) added.push(section)
   }

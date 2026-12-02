@@ -43,7 +43,7 @@ Measured on 18 fresh sessions (Flowestra 0.17.0, Opus 5.5 lead, 3 runs per cell,
 | Three repositories, one shared contract | 1.81M tokens | 2.00M tokens | +10% (within spread) | −5% | −17% |
 | Fixed cost per request | | | +9k tokens, mostly cached | | |
 
-Delegation happens on its own: in all 9 runs Sonnet workers wrote every change, no Opus worker ran, and the lead edited no project file. The Opus share fell on every task. Total tokens fell on the larger task and were about even on the other two. In dollars at list prices, which weigh Opus and Sonnet tokens by their price, the larger task cost 16% less, the three-repository task 5% less and the small one 4% more. Output was higher on every task, by 9–36%. The three-repository task finished 29% faster, because its units ran in parallel. The tests passed in every run, including a hidden 40-test acceptance suite on the multi-repo task. The sample is small (3 runs per cell). The current version is 0.17.3: 0.17.1 changed only the rule workers follow when a brief leaves a high-risk decision open, 0.17.2 only how the journal index is rebuilt, and 0.17.3 added a second Opus reader for units tests cannot vouch for. None of them was re-measured; no benchmark run hit the changed rule.
+Delegation happens on its own: in all 9 runs Sonnet workers wrote every change, no Opus worker ran, and the lead edited no project file. The Opus share fell on every task. Total tokens fell on the larger task and were about even on the other two. In dollars at list prices, which weigh Opus and Sonnet tokens by their price, the larger task cost 16% less, the three-repository task 5% less and the small one 4% more. Output was higher on every task, by 9–36%. The three-repository task finished 29% faster, because its units ran in parallel. The tests passed in every run, including a hidden 40-test acceptance suite on the multi-repo task. The sample is small (3 runs per cell). The current version is 0.18.0: 0.18.0 added execution discipline (findings, budgets, delegation contracts, nested control, MCP failure handling and concise reporting); 0.17.1 changed only the rule workers follow when a brief leaves a high-risk decision open, 0.17.2 only how the journal index is rebuilt, and 0.17.3 added a second Opus reader for units tests cannot vouch for. None of them, 0.18.0 included, was re-measured; no benchmark run hit the changed rule.
 
 **[Full benchmark: method, every run, benefits, limitations and when it's worth it →](BENCHMARK.md)**
 
@@ -153,10 +153,11 @@ Installing the mod gives the main session the routing policy, the workers, the g
    When no model is on for a tier, work routed to it is refused and the orchestrator does it itself or asks you. A change applies from the next session.
 
    "When a worker can't be verified" (`start anyway` by default): `block` refuses a worker the gate could not check instead of letting it start unchecked.
-3. **Choose what the journal keeps.** Open `/config` and set "Mask secrets in the journal" (on by default) and "Journal content" (`full` by default, or `capped`, or `index`). A change applies from the next session. Nothing is deleted automatically; see `/journal` below.
-4. **Approved designs go to `.flowestra/decisions.md`** (`full` only). Each approved design is a dated entry in that file at the project root, and worker briefs point at that entry. Commit the folder or add it to `.gitignore`, as you prefer.
-5. **Add project constraints, if any.** A project's `CLAUDE.md` can list resources its work shares (one test database, one device, one editor) and can send a kind of work to a higher tier than the policy would. It should never send work to a lower one: the policy is the only source of routing rules.
-6. **Start working.** Ask for something that needs more than one step. The orchestrator opens a task, declares its units and spawns workers, and the board shows them.
+3. **Choose how much is said, and how deep workers may nest.** Open `/config`. "Communication" is `concise` by default: results, not narration, with empty report sections left out and a message to you at milestones, blockers, decisions and completion. `normal` allows short progress notes; `verbose` explains progress and reasoning as work goes. Critical errors, safety information and unresolved correctness concerns are never shortened. "Nested worker depth" is `1` by default: a worker whose unit allows it may start workers that start no more. `2` or `3` is the deepest any unit may allow. Nesting stays off for every unit that does not carry `delegate`. A change applies from the next session.
+4. **Choose what the journal keeps.** Open `/config` and set "Mask secrets in the journal" (on by default) and "Journal content" (`full` by default, or `capped`, or `index`). A change applies from the next session. Nothing is deleted automatically; see `/journal` below.
+5. **Approved designs go to `.flowestra/decisions.md`** (`full` only). Each approved design is a dated entry in that file at the project root, and worker briefs point at that entry. Commit the folder or add it to `.gitignore`, as you prefer.
+6. **Add project constraints, if any.** A project's `CLAUDE.md` can list resources its work shares (one test database, one device, one editor) and can send a kind of work to a higher tier than the policy would. It should never send work to a lower one: the policy is the only source of routing rules.
+7. **Start working.** Ask for something that needs more than one step. The orchestrator opens a task, declares its units and spawns workers, and the board shows them.
 
 What a declaration looks like, through the `AgentBoard` tool the mod registers:
 
@@ -205,6 +206,8 @@ Send board updates with the next real action (a unit may be declared in the resp
 | `wave` | The wave of workers running or about to start; raised by the board when a later wave's worker starts |
 | `units` | The full list of the task's work units (it replaces the previous list) |
 | `close` | `true` closes the active task |
+| `findings` | Things a worker noticed outside its brief, each with a class (blocking, relevant, deferred or unverified), a note and, for blocking ones, the units it holds. Sent on their own, they update by id |
+| `mark` | Sets verdicts (accepted, rejected) or states (pending, done, failed) by unit id without resending the units list |
 
 Each unit has an `id`, a `label` of one to four words, a `wave` and optional `dependsOn`. A unit a worker carries out also has:
 
@@ -216,6 +219,11 @@ Each unit has an `id`, a `label` of one to four words, a `wave` and optional `de
 | `verdict` | accepted or rejected, sent once the orchestrator has checked the result. A rejection can later be corrected to accepted, which withdraws the failure |
 | `spec` | The approved spec the unit builds from; its worker is refused while the file does not exist |
 | `context` | Up to eight files or earlier units whose text is placed in the worker's brief (32,000 characters an item, 96,000 in all) |
+| `check` | targeted, integration or full: how much of the checks the unit's result stands for. A verdict waits until the result is in |
+| `resource` | One to four names of shared things the unit uses (a database, a device); units naming the same one do not run at the same time |
+| `budget` | A limit on the unit: `minutes`, `attempts` and/or `tokens`. Past it the worker's next tool call is refused and it reports what it has |
+| `investigate` | Lets the unit look into a finding: the question, why it is worth it and when to stop. Needs a budget with minutes and attempts |
+| `delegate` | Lets a sonnet or opus unit start nested workers: how many, and how deep (up to the "Nested worker depth" setting) |
 
 A unit the orchestrator carries out itself has no tier and takes `declared` (pending, done or failed) instead.
 
@@ -264,6 +272,14 @@ Each task folder also holds state.bak.json, a backup of its state file. The work
 - **The built-in agent types listed above are unavailable** while the mod is loaded, to the main session and to every agent it starts. A skill that starts agents through the Agent tool is refused unless a unit covers each one; a skill that runs in its own agent is not checked (see "What the gate does not check").
 - **The gate governs agent starts, not everything a session does.** It checks the agents Claude Code tells mods about; the exceptions above are shown, not refused, and a fault in the mod lets spawns through unchecked unless "When a worker can't be verified" is set to block. Every such case is on the board and in the audit file.
 - **Other mods that start agents of their own** go through the same gate, and are refused unless a unit covers them.
+- **Polling is held.** A read-only call that returned the same result twice in a row is refused for up to 120 seconds. Do other work or wait for the completion notice. Calls that act, such as a click or a write, are never held for this.
+- **An unchanged long command is not rerun.** A foreground command that ran for a minute or more is refused if run again with no edit or writing command in between. Start the call's description with `Rerun:` and a reason to run it anyway.
+- **MCP failures are classified.** A failing MCP call is sorted as invalid arguments, a missing parameter, an unsupported tool, a permission, a transport failure, a timeout, a conflict, a wrong state or the tool's own error, and the worker gets one short line on the first of each kind. The same call is refused when it failed for a reason that an unchanged retry cannot fix.
+- **Only read-only MCP calls are retried.** A call the tool declares read-only is retried a bounded number of times after a transport failure, a timeout or a conflict. Nothing else is retried automatically.
+- **Repeated failures are held.** Three failures in a row with the same error hold that tool for that worker for 120 seconds, or until another call to the same server succeeds.
+- **A timeout is reconciled before a repeat.** If a call that may change something times out, the identical call is refused once until a call to the same server has succeeded, so its effect can be checked first.
+- **Nested delegation is off by default.** Only a unit with `delegate` gets a worker that may start others, within the "Nested worker depth" setting; nested workers must be Flowestra workers at or below the unit's tier.
+- **Briefs to Flowestra workers need sections.** A brief must state TASK, SCOPE, ACCEPTANCE (or TARGETS or DELIVERABLE), CHECK and STOP WHEN, each on a line of its own, or the start is refused. Other agent types are not checked.
 - **The mod is generic.** It contains nothing specific to any project.
 
 ## Development

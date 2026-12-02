@@ -200,5 +200,17 @@ export function logDiff(before: Board, after: Board, at: number): LogEntry[] {
     const task = (after.parked ?? []).length > 0 ? ` · ${after.taskId}` : ''
     out.push({ at, kind: 'phase', who: 'lead', text: `phase → ${after.phase}${task}` })
   }
+  if (!switched) {
+    const was = new Map((before.findings ?? []).map(f => [f.id, f]))
+    for (const f of after.findings ?? []) {
+      const prev = was.get(f.id)
+      if (prev === undefined) out.push({ at, kind: 'audit', who: 'lead', text: `finding ${f.id}: ${f.class}` })
+      else if (prev.state !== f.state) out.push({ at, kind: 'audit', who: 'lead', text: `finding ${f.id} ${f.state}` })
+    }
+    const obj = after.objective
+    if (before.task !== after.task && typeof obj === 'string' && obj !== '' && after.task !== obj) {
+      out.push({ at, kind: 'audit', who: 'lead', text: 'objective changed after approval' })
+    }
+  }
   return out
 }

@@ -540,3 +540,38 @@ describe('U3 additions (0.11.0): file names, state copies, moved line logic', ()
     expect(parseShard(line.slice(0, line.lastIndexOf('\t') + 1))).toEqual([])
   })
 })
+
+describe('findings and 0.18.0 unit fields', () => {
+  const finding = (over: Record<string, unknown> = {}) => ({ id: 'f1', class: 'blocking', note: 'schema drift', blocks: ['u1', 'u2'], state: 'open', at: 99, ...over })
+  const rich = () => slot({
+    findings: [finding(), finding({ id: 'f2', class: 'deferred', blocks: [], state: 'resolved', settledBy: ['u1', 'u9'] })] as never,
+    objective: 'ship it',
+    units: [unit({
+      check: 'targeted', resource: ['db', 'port-80'], budget: { minutes: 30, attempts: 2 },
+      investigate: { finding: 'f1', question: 'q', value: 'v', stopWhen: 's', criterion: 'c' }, delegate: { workers: 3, depth: 2 },
+    })],
+  })
+  test('a slot with findings and the new unit fields round-trips', () => {
+    expect(parseStateJson(stateJson(input(rich())))).toEqual(rich())
+  })
+  test('a 0.17.3 state.json reads unchanged, with no new keys', () => {
+    const got = parseStateJson(stateJson(input()))
+    expect(got).toEqual(slot())
+    expect(Object.keys(got?.units[0] ?? {})).toEqual(Object.keys(unit()))
+    expect(got).not.toHaveProperty('findings')
+  })
+  test('a malformed optional field is dropped and the slot kept', () => {
+    const good = JSON.parse(stateJson(input())) as Record<string, unknown>
+    const bad = { ...slot(), findings: [{ id: 'f1' }], objective: 5, units: [{ ...unit(), check: 'huge', resource: [1], budget: { minutes: 'x' }, investigate: {}, delegate: { workers: 'a' } }] }
+    const got = parseStateJson(JSON.stringify({ ...good, slot: bad }))
+    expect(got).toEqual(slot({ units: [unit()] }))
+  })
+  test('state.md without findings is unchanged; with findings it appends them', () => {
+    expect(stateMd(input(slot({ findings: [] })))).toBe(stateMd(input()))
+    const t = stateMd(input(rich()))
+    expect(t.endsWith('/5\n\nfindings:\nf1 | blocking | open | blocks u1,u2 | schema drift\nf2 | deferred | resolved | blocks - | schema drift\n')).toBe(true)
+  })
+  test('STATE_SHAPE stays state-1', () => {
+    expect((JSON.parse(stateJson(input(rich()))) as { shape: string }).shape).toBe('state-1')
+  })
+})

@@ -16,6 +16,7 @@ export type AgentBox = {
   reason: string | null      // why it failed or stopped, when known
   tokens: Tokens | null      // null = no usage has been reported for this agent
   tokensPartial: boolean     // true when the agent was already running before the board loaded
+  briefHash?: string | null; nestedUnder?: string | null; level?: number   // 0.18.0: nestedUnder is the root unit key; level absent = 1
   startedAt: number | null; endedAt: number | null; lastEventAt: number | null
   lastTool: string | null
   briefChars: number | null; resultChars: number | null   // sizes of what went out and came back
@@ -72,7 +73,19 @@ export type Unit = {
   verdict: Verdict | null    // null until the orchestrator has checked the output; 'rejected' is a failure (§8)
   spec: string | null        // path of the approved spec the unit builds from (absolute, or relative to the working directory)
   context: string[]          // up to 8 items the worker is given: an absolute path (optionally `#heading`) or `<task-id>:<unit-id>` (that unit's newest journal entry); [] when none
+  // 0.18.0: present only when the call gave them
+  check?: CheckScope; resource?: string[]; budget?: Budget; investigate?: Investigate; delegate?: Delegate
 }
+// ---- 0.18.0 execution discipline: all new fields optional; absent means the default
+export type CheckScope = 'targeted' | 'integration' | 'full'
+export type Budget = { minutes?: number; attempts?: number; tokens?: number }   // at least one present
+export type Investigate = { finding: string; question: string; value: string; stopWhen: string; criterion?: string }
+export type Delegate = { workers: number; depth?: number }                       // depth default 1
+export type FindingClass = 'blocking' | 'relevant' | 'deferred' | 'unverified'
+export type FindingState = 'open' | 'resolved' | 'unresolved'
+export type Finding = { id: string; class: FindingClass; note: string; blocks: string[]; state: FindingState; at: number; settledBy?: string[] }   // at: epoch ms first recorded
+export type UnitRun = { firstAt: number; attempts: number; raises: number }      // attempts: fresh spawns and resumes (not nested children); raises: budget increases after firstAt
+export type CommMode = 'concise' | 'normal' | 'verbose'
 // One rejected unit, counted once per (task, unit). Two of one task type at one tier
 // send that type one tier up for the rest of the session (§8): enforced for haiku and sonnet.
 // An entry is withdrawn when its unit's verdict is corrected to accepted.
@@ -91,6 +104,7 @@ export type TaskSlot = {
   units: Unit[]
   status: TaskStatus
   activeAt: number           // epoch ms it was last the active task (the most recent parked one becomes active on a close)
+  findings?: Finding[]; objective?: string | null
 }
 export type Board = {
   taskId: string | null; repo: string | null                         // the active task's id and repository; null: no task is open
@@ -104,6 +118,8 @@ export type Board = {
   activeAt: number                                                   // epoch ms the active task became active
   leadByTask: Record<string, Tokens>                                 // the lead's tokens by the task active at each request; '' = no task open
   boardSent: Record<string, { calls: number; chars: number }>        // AgentBoard calls applied, by task; '' = none
+  findings?: Finding[]; objective?: string | null                    // the active task's, as task/phase are
+  unitRuns?: Record<string, UnitRun>                                 // key `${taskId ?? ''}:${unitId}`; session-wide
 }
 
 // What the pane draws from besides the board: the clock tick and whether the

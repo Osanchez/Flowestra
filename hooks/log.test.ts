@@ -633,3 +633,24 @@ test('logDiff: a box with ungated null behaves as an unmarked one', () => {
   const out = logDiff(emptyBoard(T0), boardOf([mk('a1', { ungated: null })]), AT)
   expect(ungatedEntries(out).map(e => e.text)).toEqual([NO_AUDIT])
 })
+
+const fnd = (id: string, state: 'open' | 'resolved' | 'unresolved' = 'open') => ({ id, class: 'blocking' as const, note: 'n', blocks: ['u1'], state, at: 1 })
+const auditTexts = (b: Board, a: Board) => logDiff(b, a, AT).filter(e => e.kind === 'audit').map(e => `${e.who}: ${e.text}`)
+
+test('logDiff: a finding recorded', () => {
+  expect(auditTexts(emptyBoard(T0), boardOf([], { findings: [fnd('f1')] }))).toEqual(['lead: finding f1: blocking'])
+})
+
+test('logDiff: a finding state change', () => {
+  const b = boardOf([], { findings: [fnd('f1')] })
+  expect(auditTexts(b, boardOf([], { findings: [fnd('f1', 'resolved')] }))).toEqual(['lead: finding f1 resolved'])
+  expect(auditTexts(b, boardOf([], { findings: [fnd('f1')] }))).toEqual([])
+})
+
+test('logDiff: the objective changed after approval follows O1 (the task line moved off the objective)', () => {
+  const at = (task: string | null, objective?: string | null) => boardOf([], { task, ...(objective === undefined ? {} : { objective }) })
+  expect(auditTexts(at('A', 'A'), at('B', 'A'))).toEqual(['lead: objective changed after approval'])
+  expect(auditTexts(at('B', 'A'), at('A', 'A'))).toEqual([])
+  expect(auditTexts(at('A'), at('A', 'A'))).toEqual([])
+  expect(auditTexts(at('A'), at('B'))).toEqual([])
+})

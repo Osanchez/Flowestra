@@ -90,17 +90,24 @@
 // without holding them to a unit (workflow agents, a resume of an agent no unit
 // covered, the exempt types) are marked ungated on their box, never linked to a
 // unit, given a `!ungated` audit-file line and no journal entry; agents first
-// seen by another event are marked unseen. Nested spawns are held to the same
-// units as the main loop's. The setting gateOnError (`allow` by default,
+// seen by another event are marked unseen. A nested spawn (0.18.0) is allowed
+// only under a unit whose `delegate` field says so, and carries no unit of its
+// own. The setting gateOnError (`allow` by default,
 // `refuse`) decides whether a spawn the gate could not check starts or is
 // refused.
 //
-// Rewrites: the mod changes a spawn it lets through in two ways only, both for
-// a main-loop spawn a declared unit covers. When the unit names `context`, the
-// text of each item is appended to the prompt (W3, under a heading saying it
-// was inlined by the Agent Board); and when the call gives no `cwd` and the
-// active task's repository differs from the session's root, `cwd` is set to
-// that repository. Nothing else of a spawn is changed. Every other bit of
+// Rewrites: the mod changes a spawn it lets through in four ways only, all for
+// a Flowestra worker spawn a declared unit covers (or, for the last two, a
+// nested one under such a unit). When the unit names `context`, the text of
+// each item is appended to the prompt (W3, under a heading saying it was
+// inlined by the Agent Board); when the call gives no `cwd` and the active
+// task's repository differs from the session's root, `cwd` is set to that
+// repository; the Assignment block (contract.ts) is put in front of the brief
+// when the unit has check, resource, budget, investigate or delegate fields
+// or the spawn is nested; and a unit with `delegate` has its worker type
+// replaced by the tier's lead type. No other kind of spawn is touched (A3).
+// The tool-call guard (guard-calls.ts) never changes a result but by appending
+// context lines, and may deny a call before it runs. Nothing else of a spawn is changed. Every other bit of
 // bookkeeping is wrapped, so a failure inside it still hands on what `next(e)`
 // gave.
 //
@@ -111,10 +118,15 @@
 // changes the main session's model.
 
 import { atom, read, update } from 'claude-code'
-import type { AgentSpawnInput, EngineInterface, Register, Timer, TurnUsage } from 'claude-code'
+import type { AgentSpawnInput, EngineInterface, Next, Register, Timer, ToolCallInput, ToolCallResult, TurnUsage } from 'claude-code'
 
-import type { Board, GateCheck, GateFault, GateHealth, GateOutcome, LogEntry, TaskSlot, Unit, UngatedMark, Verdict, WorkerModels } from '../types'
+import type { Board, GateCheck, GateFault, GateHealth, GateOutcome, LogEntry, TaskSlot, Tier, Unit, UngatedMark, Verdict, WorkerModels } from '../types'
+import { communicationMode, nestedDepthOf } from './comms'
+import type { CommMode } from './comms'
+import { assignmentBlock, missingSections } from './contract'
 import { failOpen, runCheck } from './guard'
+import { C3_CONTEXT, afterCall, beforeCall, checkReport, classifyMcp, newLedger, stableHash } from './guard-calls'
+import type { BeforeResult, CallInfo, CallLedger, CallResult } from './guard-calls'
 import {
   GATE_SHAPE,
   UNGATED_SHORT,
@@ -223,17 +235,22 @@ import {
   openTask,
   otherEnded,
   otherTaskOf,
+  readyUnits,
   reconcile,
   resetBoard,
+  rootOf,
   rowAgents,
   runTier,
+  settleFindings,
   shownBoxes,
   slotOf,
   spawnCheck,
   taskSlots,
   tierOf,
+  unitBudgetState,
   unitState,
   ungatedOf,
+  updateRefusal,
 } from './state'
 import type { CompleteInfo, ListEntry, SpawnRequest } from './state'
 import {
@@ -254,7 +271,7 @@ import { LOG_SHAPE, emptyLog, logDiff, logPush } from './log'
 import { drawTokens } from './tokens'
 import { drawBand, drawPane, flowProps } from './view'
 import type { ViewModel } from './view'
-import { registerWorkers, tierOfWorkerType } from './workers'
+import { LEAD_NAMES, isLeadType, tierOfWorkerType, workerSpecs } from './workers'
 
 // The same values as state.ts's boardAtom and liveAtom (same refs, initial
 // values and shape tags), made here because validate reads only an atom made
@@ -308,6 +325,68 @@ let policyNow: JournalPolicy = { masking: true, content: 'full' }
 let gateMirror: GateHealth = emptyHealth(0)
 let gateNoticed = false
 
+// The communication and nestedDepth settings (0.18.0), set once per module load by `register` like policyNow.
+let commNow: CommMode = 'concise'
+let nestedDepthNow: 1 | 2 | 3 = 1
+
+// Execution discipline (0.18.0), all in module memory (a reload drops it; session.start resets it):
+// the tool-call guard's ledger, the counters the "noticed" answer line reports, the finding settlements
+// made at a completion or a spawn (told on the next board answer), the ready units already announced
+// per task, the briefs of the workers this module load started (for the restated-brief detector), and
+// the main loop's previous answer (for the repeat detector, C3).
+let ledger: CallLedger = newLedger()
+type Noticed = { mcp: Record<string, number>; poll: number; rerun: number; budget: number; nested: number; dup: number; long: number; restates: number }
+const emptyNoticed = (): Noticed => ({ mcp: {}, poll: 0, rerun: 0, budget: 0, nested: 0, dup: 0, long: 0, restates: 0 })
+let noticed: Noticed = emptyNoticed()
+let pendingSettled: string[] = []
+let announced = new Map<string, Set<string>>()
+const BRIEFS_MAX = 200
+let briefs = new Map<string, string>()
+let previousMain = ''
+let c3Pending = false
+
+function resetDiscipline(): void {
+  ledger = newLedger()
+  noticed = emptyNoticed()
+  pendingSettled = []
+  announced = new Map()
+  briefs = new Map()
+  previousMain = ''
+  c3Pending = false
+}
+
+/** Keeps a worker's brief for the restated-brief detector; the oldest go past BRIEFS_MAX. */
+function rememberBrief(agentId: string, prompt: string): void {
+  briefs.delete(agentId)
+  briefs.set(agentId, prompt)
+  while (briefs.size > BRIEFS_MAX) briefs.delete(briefs.keys().next().value as string)
+}
+
+const plural = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`
+
+/** The "noticed since your last board update" line from the counters, or '' when none moved; the counters reset. */
+function takeNoticed(): string {
+  const n = noticed
+  noticed = emptyNoticed()
+  const parts: string[] = []
+  const mcp = Object.entries(n.mcp).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+  const failures = mcp.reduce((sum, [, c]) => sum + c, 0)
+  if (failures > 0) parts.push(`${plural(failures, 'MCP failure')} (${mcp.map(([k, c]) => `${k} ${c}`).join(', ')})`)
+  if (n.poll > 0) parts.push(`${plural(n.poll, 'polling call')} held`)
+  if (n.rerun > 0) parts.push(`${plural(n.rerun, 'rerun')} held`)
+  if (n.budget > 0) parts.push(`${plural(n.budget, 'tool call')} stopped past a budget`)
+  if (n.nested > 0) parts.push(`${plural(n.nested, 'nested spawn')} refused`)
+  if (n.dup > 0) parts.push(`${plural(n.dup, 'duplicate spawn')} refused`)
+  if (n.long > 0) parts.push(plural(n.long, 'long report'))
+  if (n.restates > 0) parts.push(`${plural(n.restates, 'report')} restating ${n.restates === 1 ? 'its' : 'their'} brief`)
+  return parts.length === 0 ? '' : `noticed since your last board update: ${parts.join(', ')}`
+}
+
+type Settled = Array<{ taskId: string; findingId: string; unitId: string }>
+
+/** F1: one line per finding a settlement turned unresolved. */
+const settledLines = (settled: Settled): string[] => settled.map(s => `finding ${s.findingId} is now unresolved: unit "${s.unitId}" spent its budget`)
+
 /** What this session needs to rewrite one of its own journal entries. */
 type JournalEntry = {
   root: string // the journal root
@@ -345,6 +424,35 @@ async function now($: EngineInterface): Promise<number> {
  */
 async function changeBoard($: EngineInterface, fn: (b: Board) => Board, at: number): Promise<void> {
   await queued(() => changeBoardNow($, fn, at))
+}
+
+/**
+ * changeBoard with finding settlement (0.18.0): `fn`'s board goes through settleFindings in the same
+ * write, and what it settled is returned. A settlement that throws leaves the board as `fn` made it.
+ */
+async function changeAndSettle($: EngineInterface, fn: (b: Board) => Board, at: number): Promise<Settled> {
+  let settled: Settled = []
+  await changeBoard(
+    $,
+    b => {
+      const next = fn(b)
+      try {
+        const r = settleFindings(next, at)
+        settled = r.settled
+        return r.board
+      } catch {
+        settled = []
+        return next
+      }
+    },
+    at,
+  )
+  return settled
+}
+
+/** The settlements made outside an AgentBoard answer (a completion, a spawn): told on the next board answer. */
+function keepSettled(settled: Settled): void {
+  pendingSettled.push(...settledLines(settled))
 }
 
 /** changeBoard's body; run only as a link of the board-write queue. */
@@ -460,8 +568,19 @@ async function openPane($: EngineInterface): Promise<boolean> {
 
 // ---------------------------------------------------------------- bookkeeping per event
 
+/** Registers the worker types of the available tiers and, with the communication setting, the lead types. Never throws. */
+async function registerWorkerTypes($: EngineInterface, models: WorkerModels, comm: CommMode): Promise<void> {
+  for (const spec of workerSpecs(models, comm)) {
+    try {
+      await $.agent.register(spec)
+    } catch (error) {
+      $.ui.log(`flowestra: worker ${spec.name} not registered: ${String(error)}`)
+    }
+  }
+}
+
 async function onSessionStart($: EngineInterface, models: WorkerModels): Promise<void> {
-  await registerWorkers($, models) // never throws
+  await registerWorkerTypes($, models, commNow) // never throws
   const at = await now($)
   const board = await read($, boardAtom)
   if (board.loadedAt === 0) await update($, boardAtom, () => resetBoard(at))
@@ -509,6 +628,10 @@ type SpawnSeen = {
   resumed: boolean
   models: WorkerModels
   ungated: UngatedMark | null // the gate did not hold it to a unit (0.11.0)
+  nestedUnder?: string | null // 0.18.0: the root unit key of a nested child
+  level?: number
+  childTier?: Tier | null
+  briefHash?: string | null
 }
 
 /**
@@ -539,18 +662,27 @@ async function spawnRefusal(
   e: SpawnFields,
   contextMissing: string | null,
   models: WorkerModels,
+  plan: BriefPlan = NO_PLAN,
 ): Promise<{ refusal: string | null; faults: GateFault[] }> {
   const faults: GateFault[] = []
   const r = await runCheck(async () => {
     const board = await read($, boardAtom)
-    const unit = coveringUnit(board, { name: e.name, description: e.description })
+    // a nested spawn carries no unit of its own (0.18.0): the spec is not looked up for it
+    const unit = e.parentAgentId !== undefined ? null : coveringUnit(board, { name: e.name, description: e.description })
     let specMissing = false
     if (unit !== null) {
       const spec = await specIsMissing($, unit.spec)
       specMissing = spec.missing
       if (spec.fault !== null) faults.push(spec.fault)
     }
-    return spawnCheck(board, { ...spawnRequest(e, models), specMissing, contextMissing })
+    const extra: Partial<SpawnRequest> = {
+      parentAgentId: e.parentAgentId ?? null,
+      now: await now($),
+      nestedDepthMax: nestedDepthNow,
+      ...(isLeadType(e.subagentType) ? { lead: true } : {}),
+      ...plan.fields,
+    }
+    return spawnCheck(board, { ...spawnRequest(e, models), ...extra, specMissing, contextMissing })
   })
   if (!r.ok) faults.push(await faultOf($, 'spawn check', r.error))
   return { refusal: r.ok ? r.value : null, faults }
@@ -573,6 +705,81 @@ function spawnRequest(e: SpawnFields, models: WorkerModels): SpawnRequest {
   }
 }
 
+/**
+ * What a Flowestra worker or lead spawn needs beyond the gate's old inputs (0.18.0, A3): its brief rules'
+ * inputs (`fields`), the Assignment block, the lead type a delegating unit's spawn is rewritten to, and,
+ * for a nested spawn, the root unit's key, the child's level and tier. Every other kind of spawn (exempt
+ * types, workflow agents, resumes, forks, refused built-ins) gets NO_PLAN: its request is the 0.17.3 one.
+ */
+type BriefPlan = {
+  fields: Pick<SpawnRequest, 'briefHash' | 'briefMissing' | 'briefChars'> | Record<string, never>
+  block: string | null
+  lead: string | null
+  nested: { key: string; level: number; tier: Tier } | null
+  hash: string | null
+}
+const NO_PLAN: BriefPlan = { fields: {}, block: null, lead: null, nested: null, hash: null }
+
+const tierOfUnit = (u: Pick<Unit, 'tier'> | null | undefined): Tier | null => (u?.tier === 'opus' || u?.tier === 'sonnet' || u?.tier === 'haiku' ? u.tier : null)
+
+/**
+ * The plan for `e`, whose prompt reaches the engine as `inlinedPrompt` (context inlined) behind the block.
+ * Reads the board; runs inside runCheck by the caller.
+ */
+async function briefPlan($: EngineInterface, e: AgentSpawnInput, inlinedPrompt: string): Promise<BriefPlan> {
+  if (classifySpawn(e) !== 'checked' || e.fork || tierOfWorkerType(e.subagentType) === null) return NO_PLAN
+  const board = await read($, boardAtom)
+  const at = await now($)
+  const hash = stableHash(e.prompt.trim().replace(/\s+/g, ' ').toLowerCase())
+  const missing = missingSections(e.prompt) // on the prompt as the call gave it
+  let block: string | null = null
+  let lead: string | null = null
+  let nested: BriefPlan['nested'] = null
+  if (e.parentAgentId !== undefined) {
+    const parent = board.agents[e.parentAgentId]
+    const root = parent ? rootOf(board, parent) : null
+    const rootTier = tierOfUnit(root?.unit)
+    if (parent && root && rootTier !== null) {
+      const minutes = root.unit.budget?.minutes
+      const run = board.unitRuns?.[root.key]
+      const minutesLeft = minutes !== undefined && run ? Math.max(0, Math.ceil(minutes - (at - run.firstAt) / 60000)) : undefined
+      const taskId = root.key.slice(0, root.key.indexOf(':'))
+      const cappedDepth = Math.min(root.unit.delegate?.depth ?? 1, nestedDepthNow) // A11: what N5 enforces
+      const childLevel = (parent.level ?? 1) + 1
+      const childTier = tierOfWorkerType(e.subagentType)!
+      block = assignmentBlock({
+        unitId: root.unit.id,
+        taskId: taskId === '' ? null : taskId,
+        tier: rootTier,
+        budget: root.unit.budget,
+        delegate: root.unit.delegate && { ...root.unit.delegate, depth: cappedDepth },
+        nested: { parentId: e.parentAgentId, rootId: root.unit.id, ...(minutesLeft !== undefined ? { minutesLeft } : {}) },
+      })
+      nested = { key: root.key, level: childLevel, tier: childTier }
+      // A12: a child that may itself start the next level is the tier's lead type
+      if ((childTier === 'sonnet' || childTier === 'opus') && childLevel < 1 + cappedDepth) lead = `flowestra:${LEAD_NAMES[childTier]}`
+    }
+  } else {
+    const unit = coveringUnit(board, { name: e.name, description: e.description })
+    const tier = tierOfUnit(unit)
+    if (unit !== null && tier !== null) {
+      block = assignmentBlock({
+        unitId: unit.id,
+        taskId: board.taskId,
+        tier,
+        check: unit.check,
+        resource: unit.resource,
+        budget: unit.budget,
+        investigate: unit.investigate,
+        delegate: unit.delegate && { ...unit.delegate, depth: Math.min(unit.delegate.depth ?? 1, nestedDepthNow) }, // A11
+      })
+      if (unit.delegate && (tier === 'sonnet' || tier === 'opus') && !isLeadType(e.subagentType)) lead = `flowestra:${LEAD_NAMES[tier]}`
+    }
+  }
+  const sent = block === null ? inlinedPrompt : `${block}\n\n${inlinedPrompt}`
+  return { fields: { briefHash: hash, briefMissing: missing, briefChars: sent.length }, block, lead, nested, hash }
+}
+
 /** The context the covering unit names, resolved: the texts to inline, or the first item that did not resolve. */
 type SpawnContext = { resolved: ResolvedContext[]; missing: string | null }
 
@@ -584,7 +791,8 @@ type SpawnContext = { resolved: ResolvedContext[]; missing: string | null }
  */
 async function spawnContext($: EngineInterface, e: SpawnFields): Promise<{ context: SpawnContext | null; fault: GateFault | null }> {
   const r = await runCheck<SpawnContext>(async () => {
-    if (e.fork || e.workflow !== undefined || e.resume !== undefined) return null
+    // a nested child carries no unit of its own (0.18.0): nothing to inline for it
+    if (e.fork || e.workflow !== undefined || e.resume !== undefined || e.parentAgentId !== undefined) return null
     const board = await read($, boardAtom)
     const unit = coveringUnit(board, { name: e.name, description: e.description })
     if (unit === null) return null
@@ -1316,6 +1524,50 @@ async function otherSessionLine($: EngineInterface, board: Board, at: number): P
 }
 
 /**
+ * The answer lines after the summary (3.8), in this order, each only when non-empty: R1 units that were
+ * blocked and are ready now, O1 a changed objective, F1 findings that became unresolved, N1 what the guard
+ * noticed since the last board update (its counters reset here). Never throws: a failure leaves a line out.
+ */
+function answerLines(change: BoardUpdate, before: Board, after: Board, settled: Settled): string[] {
+  const out: string[] = []
+  try {
+    if (before.taskId !== null && before.taskId === after.taskId) {
+      const ready = new Set(readyUnits(after))
+      const woke = before.units.filter(u => unitState(before, u) === 'blocked' && ready.has(u.id)).map(u => u.id)
+      if (woke.length > 0) {
+        out.push(`ready: ${woke.join(', ')}`)
+        const seen = announced.get(after.taskId) ?? new Set<string>()
+        for (const id of woke) seen.add(id)
+        announced.set(after.taskId, seen)
+      }
+    }
+  } catch {
+    // no ready line
+  }
+  try {
+    const objective = before.objective
+    if (change.task !== undefined && typeof objective === 'string' && objective !== '' && before.task !== after.task && after.task !== objective) {
+      out.push(`objective changed after approval: it was "${objective}"; tell the user if the approved objective changed`)
+    }
+  } catch {
+    // no objective line
+  }
+  try {
+    out.push(...pendingSettled, ...settledLines(settled))
+    pendingSettled = []
+  } catch {
+    // no finding lines
+  }
+  try {
+    const seen = takeNoticed()
+    if (seen !== '') out.push(seen)
+  } catch {
+    // no noticed line
+  }
+  return out
+}
+
+/**
  * Applies an AgentBoard update and answers it. A `taskId` naming no task of the
  * board is resumed from its state.json in the journal (the repository: `repo`,
  * else the session's repository, else its root), or opened when the update has
@@ -1353,7 +1605,7 @@ async function boardToolUpdate($: EngineInterface, change: BoardUpdate, line: st
   const resumed = stored
   // the task the update named, else the one active before it ('' = none): where its characters are counted
   const sentKey = applied.taskId ?? before.taskId ?? ''
-  await changeBoard(
+  const settled = await changeAndSettle(
     $,
     b => applyBoardSent(applyBoardUpdate(resumed !== null && slotOf(b, resumed.taskId) === null ? openTask(b, resumed, at) : b, applied, at), sentKey, chars),
     at,
@@ -1361,6 +1613,7 @@ async function boardToolUpdate($: EngineInterface, change: BoardUpdate, line: st
   const after = await read($, boardAtom)
   const entered = after.taskId !== null && after.taskId !== before.taskId
   const lines = [summaryLine(line, change, before, after)]
+  lines.push(...answerLines(change, before, after, settled))
   if (entered) lines.push(...(await stateBlock($, after, at)))
   const warning = await otherSessionLine($, after, at)
   if (warning !== null) lines.push(warning)
@@ -1380,7 +1633,7 @@ async function onSpawn($: EngineInterface, seen: SpawnSeen): Promise<void> {
   const burstStarts = !Object.values(before.agents).some(
     b => b.id !== MAIN_ID && (b.status === 'starting' || b.status === 'running'),
   )
-  await changeBoard(
+  keepSettled(await changeAndSettle(
     $,
     b =>
     applySpawn(
@@ -1396,11 +1649,15 @@ async function onSpawn($: EngineInterface, seen: SpawnSeen): Promise<void> {
         resumed: seen.resumed,
         models: seen.models,
         ungated: seen.ungated,
+        nestedUnder: seen.nestedUnder ?? null,
+        ...(seen.level !== undefined ? { level: seen.level } : {}),
+        childTier: seen.childTier ?? null,
+        briefHash: seen.briefHash ?? null,
       },
       at,
     ),
     at,
-  )
+  ))
   try {
     await update($, detailAtom, d => detailSpawn(d, seen.agentId, seen.prompt, at))
   } catch {
@@ -1438,7 +1695,7 @@ async function onStep($: EngineInterface, agentId: string | undefined, usage: Tu
 
 async function onComplete($: EngineInterface, agentId: string | undefined, info: CompleteInfo): Promise<void> {
   const at = await now($)
-  await changeBoard($, b => applyComplete(b, agentId, info, at), at)
+  keepSettled(await changeAndSettle($, b => applyComplete(b, agentId, info, at), at))
   await touchNow($, at)
   try {
     await update($, detailAtom, d => detailComplete(d, agentId, at))
@@ -1486,6 +1743,8 @@ async function onToolEndDetail($: EngineInterface, agentId: string | undefined, 
 }
 
 async function onClear($: EngineInterface): Promise<void> {
+  announced = new Map()
+  pendingSettled = []
   const at = await now($)
   await resetBoardQueued($, at)
   await touchNow($, at)
@@ -1602,6 +1861,144 @@ async function wantsBand($: EngineInterface): Promise<boolean> {
   }
 }
 
+// ---------------------------------------------------------------- execution discipline (0.18.0, 3.7)
+
+/** Appends one discipline or MCP audit line (masked by appendAudit); a failed append is counted, never thrown. */
+async function auditLine($: EngineInterface, line: string | null): Promise<void> {
+  if (line === null) return
+  try {
+    await appendAudit($, line)
+  } catch (err) {
+    await noteAuditFailure($, err)
+  }
+}
+
+/** The ready units not yet announced for the active task, as the context line; null when none. */
+async function readyContext($: EngineInterface): Promise<string | null> {
+  const board = await read($, boardAtom)
+  if (board.taskId === null) return null
+  const seen = announced.get(board.taskId) ?? new Set<string>()
+  const fresh = readyUnits(board).filter(id => !seen.has(id))
+  if (fresh.length === 0) return null
+  for (const id of fresh) seen.add(id)
+  announced.set(board.taskId, seen)
+  return `Flowestra: ready to start now: ${fresh.join(', ')}.`
+}
+
+/** C1-C3 for a finished turn: counters, audit lines, and the repeat flag for the lead's next tool result. */
+async function checkReports($: EngineInterface, agentId: string | undefined, answer: string): Promise<void> {
+  const at = await now($)
+  const r = checkReport(
+    ledger,
+    {
+      agent: agentId ?? 'main',
+      answer,
+      ...(agentId !== undefined && briefs.has(agentId) ? { brief: briefs.get(agentId)! } : {}),
+      ...(agentId === undefined ? { previousMain, concise: commNow === 'concise' } : {}),
+    },
+    at,
+  )
+  if (r.long) noticed.long += 1
+  if (r.restates) noticed.restates += 1
+  if (r.repeated) c3Pending = true
+  if (agentId === undefined) previousMain = answer
+  for (const line of r.audit) await auditLine($, line)
+}
+
+const isMcpTool = (tool: string): boolean => tool.startsWith('mcp__') && !tool.startsWith('mcp__flowestra__')
+
+/** The call's arguments as the guard hashes them: the event without the keys the engine adds. */
+function callInput(e: object): Record<string, unknown> {
+  const skip = new Set(['tool', 'tool_use_id', 'agentId', 'requestMeta', 'consent'])
+  return Object.fromEntries(Object.entries(e).filter(([k]) => !skip.has(k)))
+}
+
+/** `result` with `lines` appended to its context (never any other change); a deny has no context to add to. */
+function withLines(result: ToolCallResult, lines: string[]): ToolCallResult {
+  if (lines.length === 0 || result.deny !== undefined) return result
+  return { ...result, context: [...(result.context ?? []), ...lines] } as ToolCallResult
+}
+
+/**
+ * The tool-call guard around a call (B1, P1, P2, M1-M6, P3, C3): beforeCall may deny the call; afterCall
+ * records it, may add context lines and, for a read-only MCP transport, timeout or conflict failure, asks
+ * for bounded retries (waits through $.clock, 3 s at most in all). Everything here is inside a try: an
+ * error passes the call through, or hands back the result the tool gave, untouched.
+ */
+async function guardedCall($: EngineInterface, e: ToolCallInput, next: Next<'tool.call'>): Promise<ToolCallResult> {
+  const agent = e.agentId ?? 'main'
+  const tool = String(e.tool)
+  let call: CallInfo | null = null
+  let hold: BeforeResult | null = null
+  try {
+    const start = await now($)
+    const board = await read($, boardAtom)
+    call = { agent, tool, input: callInput(e), start }
+    if (e.agentId !== undefined) {
+      const box = board.agents[e.agentId]
+      const root = box ? rootOf(board, box) : null
+      if (root) call.budget = unitBudgetState(board, root.key, start)
+    } else {
+      call.readyAtStart = readyUnits(board)
+    }
+    hold = beforeCall(ledger, call, start)
+  } catch {
+    call = null
+    hold = null
+  }
+  if (hold !== null) {
+    try {
+      if (hold.kind === 'budget') noticed.budget += 1
+      else if (hold.kind === 'poll') noticed.poll += 1
+      else if (hold.kind === 'rerun') noticed.rerun += 1
+    } catch {
+      // counters only
+    }
+    await auditLine($, hold.audit)
+    return { deny: hold.deny }
+  }
+  let latest = await next(e)
+  const lines: string[] = []
+  if (call !== null) {
+    try {
+      for (let attempts = 0; attempts < 3; attempts++) {
+        const denied = latest.deny !== undefined
+        const result: CallResult = {
+          isError: latest.isError === true,
+          text: latest.deny !== undefined ? latest.deny : typeof latest.text === 'string' ? latest.text : '',
+          isReadOnly: latest.isReadOnly === true ? true : undefined,
+          denied,
+          attempts,
+        }
+        const end = await now($)
+        if (e.agentId === undefined && call.readyAtStart !== undefined && end - (call.start ?? end) >= 60_000) {
+          result.readyAtEnd = readyUnits(await read($, boardAtom))
+        }
+        const done = afterCall(ledger, call, result, end)
+        if (done.retry !== null && done.retry.length > 0) {
+          await $.clock.sleep(done.retry[0]!, { signal: next.signal })
+          latest = await next(e)
+          continue
+        }
+        if (isMcpTool(tool) && (result.isError || result.denied)) {
+          const category = result.denied ? 'permission' : classifyMcp(result.text)
+          noticed.mcp[category] = (noticed.mcp[category] ?? 0) + 1
+        }
+        await auditLine($, done.audit)
+        if (done.context !== null) lines.push(done.context)
+        break
+      }
+    } catch {
+      // the guard misses this call; the tool's result stands as it was
+    }
+  }
+  if (c3Pending && e.agentId === undefined && latest.deny === undefined) {
+    c3Pending = false
+    lines.push(C3_CONTEXT)
+  }
+  return withLines(latest, lines)
+}
+
 // ---------------------------------------------------------------- hooks
 
 export const register: Register = (on, options) => {
@@ -1610,10 +2007,13 @@ export const register: Register = (on, options) => {
   const onError = gateOnError(options)
   const policy = journalPolicy(options)
   policyNow = policy
+  commNow = communicationMode(options)
+  nestedDepthNow = nestedDepthOf(options)
   on('session.start', async ($, e, next) => {
     // the gate's health clears each time the mod loads (C2), never on /clear
     gateMirror = emptyHealth(0)
     gateNoticed = false
+    resetDiscipline()
     try {
       const at = await now($)
       gateMirror = emptyHealth(at)
@@ -1654,6 +2054,9 @@ export const register: Register = (on, options) => {
     if ('deny' in answer) return { deny: answer.deny }
     const barred = await barredRefusal($, answer.update.units)
     if (barred !== null) return { deny: barred }
+    // the update-time rules (U1-U8); an error in the check refuses nothing
+    const refused = await failOpen(async () => updateRefusal(await read($, boardAtom), answer.update))
+    if (refused !== null) return { deny: refused }
     let chars = 0
     try {
       chars = JSON.stringify(toolArguments(e)).length
@@ -1685,7 +2088,17 @@ export const register: Register = (on, options) => {
       }
       return { deny: fork.refusal }
     }
-    return next(e)
+    const started = await next(e)
+    // 0.18.0: units that became startable, told once, after a main-loop Agent call
+    try {
+      if (e.agentId === undefined && started.deny === undefined && started.isError !== true) {
+        const ready = await readyContext($)
+        if (ready !== null) return { ...started, context: [...(started.context ?? []), ready] }
+      }
+    } catch {
+      // no ready line; the call's own result stands
+    }
+    return started
   }).catch(async ($, e, next) => {
     const strict = onError === 'refuse' && !next.called
     const f: GateFault = {
@@ -1710,14 +2123,14 @@ export const register: Register = (on, options) => {
       // bookkeeping only
     }
     const callId = typeof e.tool_use_id === 'string' ? e.tool_use_id : ''
-    if (callId.length === 0) return next(e)
+    if (callId.length === 0) return guardedCall($, e, next)
     try {
       await onToolStartDetail($, e.agentId, callId, String(e.tool), to)
     } catch {
       // bookkeeping only
     }
     try {
-      return await next(e)
+      return await guardedCall($, e, next)
     } finally {
       try {
         await onToolEndDetail($, e.agentId, callId)
@@ -1725,7 +2138,7 @@ export const register: Register = (on, options) => {
         // bookkeeping only: next's answer or error passes on untouched
       }
     }
-  })
+  }).catch(($, e, next) => next(e)) // a guard that failed or overran: the call goes on, as the tool answers it
 
   // The tier workers replace these built-in types (policy §1): kept out of the
   // model's listing and refused at dispatch. A hook that fails passes the type
@@ -1751,8 +2164,13 @@ export const register: Register = (on, options) => {
     // the covering unit's context, resolved (W3); an error gives none and a fault
     const ctx = await spawnContext($, e)
     const context = ctx.context
-    // the Model Routing Policy's spawn gate (§1, §8, §9, spec on disk, context); an error gives no refusal and a fault
-    const gate = await spawnRefusal($, e, context?.missing ?? null, models)
+    const inlined = context !== null && context.missing === null && context.resolved.length > 0 ? withContext(e.prompt, context.resolved) : null
+    // a Flowestra worker's brief rules, Assignment block and lead rewrite (A3: no other spawn gets any); an error gives none and a fault
+    const planned = await runCheck(() => briefPlan($, e, inlined?.prompt ?? e.prompt))
+    const plan = planned.ok && planned.value !== null ? planned.value : NO_PLAN
+    // the Model Routing Policy's spawn gate (§1, §8, §9, spec on disk, context, 0.18.0 discipline); an error gives no refusal and a fault
+    const gate = await spawnRefusal($, e, context?.missing ?? null, models, plan)
+    if (!planned.ok) gate.faults.unshift(await faultOf($, 'spawn check', planned.error))
     // a failed spawn check is the one fault of this spawn: the other checks read the same board
     const spawnFault = gate.faults.find(f => f.where === 'spawn check')
     const faults = spawnFault !== undefined ? [spawnFault] : [...(ctx.fault !== null ? [ctx.fault] : []), ...gate.faults]
@@ -1775,6 +2193,8 @@ export const register: Register = (on, options) => {
     const noted = faults.map(f => ({ ...f, outcome }))
     for (const f of noted) await noteFault($, f, label)
     if (refusal !== null) {
+      if (e.parentAgentId !== undefined) noticed.nested += 1
+      if (refusal.startsWith('Spawn refused: this brief is identical')) noticed.dup += 1
       try {
         await logRefusal($, label)
       } catch {
@@ -1783,12 +2203,18 @@ export const register: Register = (on, options) => {
       for (const f of noted) await auditGateFault($, null, f)
       return { deny: refusal }
     }
-    const unit = mark === null ? await auditedUnit($, e) : null
-    // the two rewrites, for a spawn a unit covers: context appended to the
-    // prompt, and cwd set to the task's repository (B2, P1 yes)
-    const inlined = context !== null && context.missing === null && context.resolved.length > 0 ? withContext(e.prompt, context.resolved) : null
+    // a nested child carries no unit of its own (0.18.0): no audit line, no journal entry
+    const unit = mark === null && e.parentAgentId === undefined ? await auditedUnit($, e) : null
+    // the rewrites, for a spawn a unit covers: context appended to the prompt, and
+    // cwd set to the task's repository (B2, P1 yes; a nested child's cwd is left to
+    // the engine, A6); for a Flowestra worker, the Assignment block in front of the
+    // brief and, for a delegating unit or a nested child that may delegate, the lead type
     const cwd = unit !== null && e.cwd === undefined && e.resume === undefined ? await taskCwd($) : null
-    const sent = inlined === null && cwd === null ? e : { ...e, ...(inlined !== null ? { prompt: inlined.prompt } : {}), ...(cwd !== null ? { cwd } : {}) }
+    const prompt = plan.block !== null ? `${plan.block}\n\n${inlined?.prompt ?? e.prompt}` : (inlined?.prompt ?? null)
+    const sent =
+      prompt === null && cwd === null && plan.lead === null
+        ? e
+        : { ...e, ...(prompt !== null ? { prompt } : {}), ...(cwd !== null ? { cwd } : {}), ...(plan.lead !== null ? { subagentType: plan.lead } : {}) }
     const result = await next(sent)
     const started = 'deny' in result && result.deny !== undefined ? null : result
     const agentId = started !== null && typeof started.agentId === 'string' ? started.agentId : ''
@@ -1797,7 +2223,7 @@ export const register: Register = (on, options) => {
         await onSpawn($, {
           agentId,
           description: e.description,
-          subagentType: e.subagentType,
+          subagentType: plan.lead ?? e.subagentType,
           model: started.model,
           name: e.name,
           parentAgentId: e.parentAgentId,
@@ -1806,7 +2232,11 @@ export const register: Register = (on, options) => {
           resumed: e.resume !== undefined,
           models,
           ungated: mark,
+          nestedUnder: plan.nested?.key ?? null,
+          ...(plan.nested !== null ? { level: plan.nested.level, childTier: plan.nested.tier } : {}),
+          briefHash: plan.hash,
         })
+        if (plan.hash !== null) rememberBrief(agentId, e.prompt)
       }
     } catch {
       // bookkeeping only: the spawn stands as it was answered
@@ -1829,7 +2259,7 @@ export const register: Register = (on, options) => {
           const je = await newEntry(
             $,
             unit,
-            { agentId, subagentType: e.subagentType, model: started.model, prompt: e.prompt, cwd: ranIn, context: inlined?.status ?? [] },
+            { agentId, subagentType: plan.lead ?? e.subagentType, model: started.model, prompt: e.prompt, cwd: ranIn, context: inlined?.status ?? [] },
             at,
           )
           if (je !== null) await journalSpawn($, je, at)
@@ -1895,6 +2325,11 @@ export const register: Register = (on, options) => {
       // bookkeeping only
     }
     try {
+      await checkReports($, e.agentId, e.answer)
+    } catch {
+      // the detectors miss this turn; the turn stands
+    }
+    try {
       if (e.agentId !== undefined) await journalComplete($, e.agentId, e.reason, e.answer, await now($))
     } catch {
       // the journal misses this result; the turn stands
@@ -1933,7 +2368,7 @@ export const register: Register = (on, options) => {
   on('prompt.compose', async ($, e, next) => {
     const composed = await next(e)
     if (!wantsBoardSection(e.traits)) return composed
-    return { sections: withFlowestraSections(composed.sections, mode, modelsNote(models)) }
+    return { sections: withFlowestraSections(composed.sections, mode, modelsNote(models), commNow) }
   })
 
   // The pane. On the terminal the flow diagram is the surface module, keyed
@@ -1942,7 +2377,7 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'Pane', requestId: 'flowestra' }, async ($, e) => {
     let injected: Injected[]
     try {
-      injected = injectedParts(mode, modelsNote(models))
+      injected = injectedParts(mode, modelsNote(models), commNow)
     } catch {
       injected = []
     }

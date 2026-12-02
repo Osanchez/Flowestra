@@ -30,7 +30,7 @@ describe('the constants', () => {
   test('tiers, verdicts and the limits', () => {
     expect([...TIERS]).toEqual(['opus', 'sonnet', 'haiku'])
     expect([...VERDICTS]).toEqual(['accepted', 'rejected'])
-    expect(AUDIT_MAX_CHARS).toBe(400)
+    expect(AUDIT_MAX_CHARS).toBe(500)
     expect(SPEC_MAX_CHARS).toBe(500)
   })
   test('the task types of each tier', () => {
@@ -196,7 +196,7 @@ describe('the policy section', () => {
     expect(ROUTING_BOARD_NOTE.includes('\n')).toBe(false)
   })
   test('the board note holds the gate-exceptions sentence right after the fork sentence, and the rest is unchanged', () => {
-    const sentence = 'Agents that other agents start are held to the same units, named in the call; a resumed worker (a message to a finished one) is refused when its unit was rejected, its kind is barred at its tier, or its tier\'s model has changed since it started. Workflow agents, skills that run in their own agent and agents the board did not see start are not checked: the board marks them ungated. When the board\'s answer says the gate is degraded, a check failed with an error: tell the user.'
+    const sentence = 'An agent may start other agents only when its unit\'s delegate field allows it (refused otherwise); a resumed worker (a message to a finished one) is refused when its unit was rejected, its kind is barred at its tier, or its tier\'s model has changed since it started. Workflow agents, skills that run in their own agent and agents the board did not see start are not checked: the board marks them ungated. When the board\'s answer says the gate is degraded, a check failed with an error: tell the user.'
     const fork = 'with no tier and no audit line.'
     expect(ROUTING_BOARD_NOTE).toContain(`${fork} ${sentence} A unit may also name context,`)
     expect(ROUTING_BOARD_NOTE.split(sentence).length).toBe(2)

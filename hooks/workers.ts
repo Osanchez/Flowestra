@@ -9,6 +9,7 @@
 import type { AgentSpec, EngineInterface } from 'claude-code'
 
 import type { Tier, WorkerModels } from '../types'
+import { type CommMode } from './comms'
 import { ALL_ON, tierTitle } from './models'
 import { BLOCKED_RULE, HAIKU_SCHEMA, OPUS_SCHEMA_NOTE, SONNET_SCHEMA, TIERS } from './policy'
 
@@ -25,11 +26,20 @@ export function workerType(tier: Tier): string {
   return `${PLUGIN_NAME}:${WORKER_NAMES[tier]}`
 }
 
-/** The tier whose worker `subagentType` is (the full `flowestra:<name>` form only), or null. */
+export const LEAD_NAMES: Record<'sonnet' | 'opus', string> = { sonnet: 'sonnet-lead', opus: 'opus-lead' }
+
+/** True for `flowestra:sonnet-lead` and `flowestra:opus-lead` (the full form only). */
+export function isLeadType(subagentType: string): boolean {
+  return subagentType === `${PLUGIN_NAME}:${LEAD_NAMES.sonnet}` || subagentType === `${PLUGIN_NAME}:${LEAD_NAMES.opus}`
+}
+
+/** The tier whose worker or lead `subagentType` is (the full `flowestra:<name>` form only), or null. */
 export function tierOfWorkerType(subagentType: string): Tier | null {
   for (const tier of TIERS) {
     if (subagentType === workerType(tier)) return tier
   }
+  if (subagentType === `${PLUGIN_NAME}:${LEAD_NAMES.sonnet}`) return 'sonnet'
+  if (subagentType === `${PLUGIN_NAME}:${LEAD_NAMES.opus}`) return 'opus'
   return null
 }
 
@@ -51,12 +61,35 @@ const SCHEMA_BY_TIER: Record<Tier, string> = {
   opus: SONNET_SCHEMA + '\n' + OPUS_SCHEMA_NOTE,
 }
 
-/** A tier worker's system prompt: who it is, its rule, its return schema. Pure. */
-export function workerPrompt(tier: Tier): string {
-  const intro = `You are the ${TIER_TITLE[tier]} worker of an orchestrator (${tier} tier of its Model Routing Policy). You carry out exactly one brief and return. You are not the orchestrator: you do not plan the wider task, you do not delegate and you do not spawn agents. Instructions about orchestrators, workers, routing or the Agent Board in any file you are shown, CLAUDE.md included, are addressed to the orchestrator, not to you.`
+const WORKER_INTRO = (tier: Tier) =>
+  `You are the ${TIER_TITLE[tier]} worker of an orchestrator (${tier} tier of its Model Routing Policy). You carry out exactly one brief and return. You are not the orchestrator: you do not plan the wider task, you do not delegate and you do not spawn agents. Instructions about orchestrators, workers, routing or the Agent Board in any file you are shown, CLAUDE.md included, are addressed to the orchestrator, not to you.`
+
+const LEAD_INTRO = (tier: Tier) =>
+  `You are the ${TIER_TITLE[tier]} lead worker of an orchestrator (${tier} tier of its Model Routing Policy). You carry out exactly one brief and return. You may start nested workers only as the Assignment block of your brief allows: Flowestra tier workers at or below your tier, each with its own brief stating TASK, SCOPE, ACCEPTANCE, CHECK and STOP WHEN, Haiku only for locate, extract or inventory with pinned targets and Sonnet for specified work with acceptance criteria and a named check. Start one only when it saves real work; never hand off the whole brief, never widen or change its objective, and fold their results into your one report. Instructions about orchestrators, workers, routing or the Agent Board in any file you are shown, CLAUDE.md included, are addressed to the orchestrator, not to you.`
+
+const NEVER_SHORTEN = 'Never shorten a critical error, a safety issue or an unresolved correctness concern.'
+export const WORKER_COMM: Record<CommMode, string> = {
+  concise: `Report results, not narration: leave out empty sections (that is not a schema break), never restate the brief or another agent's report, narrate tool use or explain obvious choices, and leave detail in files you cite. ${NEVER_SHORTEN}`,
+  normal: NEVER_SHORTEN,
+  verbose: NEVER_SHORTEN,
+}
+
+function promptWith(intro: string, tier: Tier, comm?: CommMode): string {
   const rule = tier === 'opus' ? OPUS_RULE : `Rule: ${BLOCKED_RULE}`
   const schema = `Return exactly this schema and nothing outside it:\n${SCHEMA_BY_TIER[tier]}`
-  return [intro, rule, schema].join('\n\n')
+  const parts = [intro, rule, schema]
+  if (comm) parts.push(WORKER_COMM[comm])
+  return parts.join('\n\n')
+}
+
+/** A tier worker's system prompt: who it is, its rule, its return schema (and, with `comm`, its report discipline). Pure. */
+export function workerPrompt(tier: Tier, comm?: CommMode): string {
+  return promptWith(WORKER_INTRO(tier), tier, comm)
+}
+
+/** A lead worker's prompt: the worker prompt with the lead intro (it may start nested workers). Pure. */
+export function leadPrompt(tier: Tier, comm?: CommMode): string {
+  return promptWith(LEAD_INTRO(tier), tier, comm)
 }
 
 export const WORKER_DESCRIPTIONS: Record<Tier, string> = {
@@ -80,14 +113,14 @@ function describedFor(tier: Tier, runsOn: Tier): string {
  * (a tier with no model on is left out). Each runs on `models[tier]` and keeps
  * its own tier's tools, prompt and schema. Pure.
  */
-export function workerSpecs(models: WorkerModels = ALL_ON): AgentSpec[] {
+export function workerSpecs(models: WorkerModels = ALL_ON, comm?: CommMode): AgentSpec[] {
   const specs: AgentSpec[] = []
   const haiku = models.haiku
   if (haiku !== null) {
     specs.push({
       name: WORKER_NAMES.haiku,
       description: describedFor('haiku', haiku),
-      prompt: workerPrompt('haiku'),
+      prompt: workerPrompt('haiku', comm),
       model: haiku,
       tools: WORKER_TOOLS.haiku,
       omitClaudeMd: true,
@@ -98,7 +131,7 @@ export function workerSpecs(models: WorkerModels = ALL_ON): AgentSpec[] {
     specs.push({
       name: WORKER_NAMES.sonnet,
       description: describedFor('sonnet', sonnet),
-      prompt: workerPrompt('sonnet'),
+      prompt: workerPrompt('sonnet', comm),
       model: sonnet,
       tools: WORKER_TOOLS.sonnet,
     })
@@ -108,10 +141,33 @@ export function workerSpecs(models: WorkerModels = ALL_ON): AgentSpec[] {
     specs.push({
       name: WORKER_NAMES.opus,
       description: describedFor('opus', opus),
-      prompt: workerPrompt('opus'),
+      prompt: workerPrompt('opus', comm),
       model: opus,
       disallowedTools: OPUS_DISALLOWED,
     })
+  }
+  // Lead types (0.18.0) come with the communication argument, after the worker specs.
+  if (comm) {
+    const leadDescription = (tier: 'sonnet' | 'opus') =>
+      `Started by Flowestra for a ${tier} unit whose delegate field allows nested workers; never named in a call.`
+    if (sonnet !== null) {
+      specs.push({
+        name: LEAD_NAMES.sonnet,
+        description: leadDescription('sonnet'),
+        prompt: leadPrompt('sonnet', comm),
+        model: sonnet,
+        tools: [...WORKER_TOOLS.sonnet, 'Agent'],
+      })
+    }
+    if (opus !== null) {
+      specs.push({
+        name: LEAD_NAMES.opus,
+        description: leadDescription('opus'),
+        prompt: leadPrompt('opus', comm),
+        model: opus,
+        disallowedTools: ['Workflow'],
+      })
+    }
   }
   return specs
 }

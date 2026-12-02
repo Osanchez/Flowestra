@@ -25,6 +25,7 @@ import {
   withFlowestraSections,
 } from './board'
 import type { BoardUpdate } from './board'
+import { disciplineSection } from './comms'
 import type { Unit } from '../types'
 import { WORKFLOW_SECTION_ID, workflowText } from './workflow'
 import type { WorkflowMode } from './workflow'
@@ -58,7 +59,7 @@ const SELF = { declared: 'pending', tier: null, kind: null, audit: null, verdict
 
 describe('parseBoardUpdate: the update as a whole', () => {
   test('refuses an empty update', () => {
-    expect(refused({})).toMatch(/^empty update: give at least one of task, taskId, repo, close, phase, wave, units$/)
+    expect(refused({})).toMatch(/^empty update: give at least one of task, taskId, repo, close, phase, wave, units, findings, mark$/)
   })
   test('refuses an update whose fields are all undefined', () => {
     expect(refused({ task: undefined })).toMatch(/^empty update/)
@@ -70,7 +71,7 @@ describe('parseBoardUpdate: the update as a whole', () => {
   })
   test('refuses an unknown extra field, naming it', () => {
     expect(refused({ phase: 'design', colour: 'red' })).toBe(
-      'unknown field "colour"; allowed fields are task, taskId, repo, close, phase, wave, units',
+      'unknown field "colour"; allowed fields are task, taskId, repo, close, phase, wave, units, findings, mark',
     )
   })
   test('refuses token counts, saying they are measured', () => {
@@ -168,7 +169,7 @@ describe('parseBoardUpdate: units', () => {
   })
   test('refuses an unknown field on a unit, naming unit and field', () => {
     expect(refused({ units: [unit('a', { owner: 'me' })] })).toBe(
-      'unit "a" (units[0]): unknown field "owner"; allowed fields are id, label, wave, dependsOn, declared, tier, kind, audit, verdict, spec, context',
+      'unit "a" (units[0]): unknown field "owner"; allowed fields are id, label, wave, dependsOn, declared, tier, kind, audit, verdict, spec, context, check, resource, budget, investigate, delegate',
     )
   })
   test('refuses token counts on a unit', () => {
@@ -415,14 +416,14 @@ describe('parseBoardUpdate: a unit with a tier', () => {
       `${at}field "audit" names tier "cheap" but the unit's tier is "haiku"`,
     )
   })
-  test('refuses an audit over 400 characters after trimming, accepts exactly 400', () => {
-    const long = `${'x'.repeat(391)}|haiku|y|z`
-    expect(long.length).toBe(401)
+  test('refuses an audit over 500 characters after trimming, accepts exactly 500', () => {
+    const long = `${'x'.repeat(491)}|haiku|y|z`
+    expect(long.length).toBe(501)
     expect(refused({ units: [tiered('s', { audit: `  ${long}  ` })] })).toBe(
-      `${at}field "audit" is 401 characters after trimming; at most 400 are allowed`,
+      `${at}field "audit" is 501 characters after trimming; at most 500 are allowed`,
     )
-    const exact = `${'x'.repeat(390)}|haiku|y|z`
-    expect(accepted({ units: [tiered('s', { audit: `  ${exact} ` })] }).units?.[0]?.audit).toBe(`${'x'.repeat(390)} | haiku | y | z`)
+    const exact = `${'x'.repeat(490)}|haiku|y|z`
+    expect(accepted({ units: [tiered('s', { audit: `  ${exact} ` })] }).units?.[0]?.audit).toBe(`${'x'.repeat(490)} | haiku | y | z`)
   })
   test('normalises the audit: four trimmed parts joined with " | ", the tier part lower-cased', () => {
     expect(accepted({ units: [tiered('s', { audit: '  find foo|HaiKu   |  step 2 |I read each line ' })] }).units?.[0]?.audit).toBe(
@@ -543,7 +544,7 @@ describe('answers', () => {
     const items = units?.items as { additionalProperties: unknown; required: unknown; properties: Record<string, Record<string, unknown>> }
     expect(items.additionalProperties).toBe(false)
     expect(items.required).toEqual(['id', 'label', 'wave'])
-    expect(Object.keys(items.properties)).toEqual(['id', 'label', 'wave', 'dependsOn', 'declared', 'tier', 'kind', 'audit', 'verdict', 'spec', 'context'])
+    expect(Object.keys(items.properties)).toEqual(['id', 'label', 'wave', 'dependsOn', 'declared', 'tier', 'kind', 'audit', 'verdict', 'spec', 'context', 'check', 'resource', 'budget', 'investigate', 'delegate'])
     expect(items.properties.tier?.enum).toEqual(['opus', 'sonnet', 'haiku', null])
     expect(items.properties.tier?.type).toEqual(['string', 'null'])
     expect(items.properties.kind?.enum).toEqual([
@@ -551,7 +552,7 @@ describe('answers', () => {
       'implement', 'tests', 'fix', 'explore', 'summarize', 'review', 'docs',
       'design', 'debug', null,
     ])
-    expect(items.properties.audit?.maxLength).toBe(400)
+    expect(items.properties.audit?.maxLength).toBe(500)
     expect(items.properties.audit?.type).toEqual(['string', 'null'])
     expect(items.properties.verdict?.enum).toEqual(['accepted', 'rejected', null])
     expect(items.properties.spec?.maxLength).toBe(500)
@@ -559,7 +560,7 @@ describe('answers', () => {
   })
   test('the schema has taskId, repo, close and unit context', () => {
     const props = BOARD_TOOL_SCHEMA.properties as Record<string, Record<string, unknown>>
-    expect(Object.keys(props)).toEqual(['task', 'taskId', 'repo', 'close', 'phase', 'wave', 'units'])
+    expect(Object.keys(props)).toEqual(['task', 'taskId', 'repo', 'close', 'phase', 'wave', 'units', 'findings', 'mark'])
     expect(props.taskId?.type).toBe('string')
     expect(props.repo?.type).toBe('string')
     expect(props.close?.type).toBe('boolean')
@@ -619,7 +620,7 @@ describe('answers', () => {
   })
   test('answerBoardCall denies an empty call', () => {
     expect(answerBoardCall({ tool: BOARD_TOOL_FULL_NAME, tool_use_id: 'tu3' })).toEqual({
-      deny: 'empty update: give at least one of task, taskId, repo, close, phase, wave, units',
+      deny: 'empty update: give at least one of task, taskId, repo, close, phase, wave, units, findings, mark',
     })
   })
   test('boardCommandText', () => {
@@ -742,6 +743,20 @@ describe('withFlowestraSections with a models note', () => {
   })
 })
 
+describe('withFlowestraSections with a communication mode (0.18.0)', () => {
+  test('no mode: no discipline section (the lists above are unchanged)', () => {
+    expect(withFlowestraSections([], 'full').some(s => s.id === 'flowestra:discipline')).toBe(false)
+  })
+  test('a mode adds the discipline section after the policy\'s, once, never replacing a present one', () => {
+    const out = withFlowestraSections([], 'off', '', 'normal')
+    expect(out.map(s => s.id)).toEqual(['flowestra:orchestrator', POLICY_SECTION_ID, 'flowestra:discipline'])
+    expect(out[2]).toEqual(disciplineSection('normal'))
+    expect(withFlowestraSections(out, 'off', '', 'normal')).toBe(out)
+    const mine = { id: 'flowestra:discipline', text: 'mine', scope: 'session' as const }
+    expect(withFlowestraSections([mine], 'off', '', 'concise').find(x => x.id === 'flowestra:discipline')).toBe(mine)
+  })
+})
+
 describe('the /board command texts (0.13.0)', () => {
   test('the description and the three Tokens answers', () => {
     expect(BOARD_COMMAND_DESCRIPTION).toBe('Open or close the Agent Board; /board tokens opens it on the Tokens tab')
@@ -750,5 +765,201 @@ describe('the /board command texts (0.13.0)', () => {
     expect(TOKENS_WAITING_TEXT).toBe('Agent Board: the Tokens tab will show once the terminal is wide enough.')
     expect(TOKENS_FAILED_TEXT).toBe('Agent Board: the Tokens tab could not be shown.')
     expect(BOARD_USAGE_TEXT).toBe('/board opens or closes the pane; /board tokens opens it on the Tokens tab.')
+  })
+})
+
+
+describe('0.18.0: unit fields check, resource, budget, investigate, delegate', () => {
+  const at = 'unit "s" (units[0]): '
+  const sonnet = (extra: Record<string, unknown> = {}) => tiered('s', { tier: 'sonnet', kind: 'implement', audit: auditFor('sonnet'), ...extra })
+  const full = { minutes: 30, attempts: 2 }
+
+  test('a unit without new fields parses to exactly the 0.17.3 object, with no new keys', () => {
+    const [a] = accepted({ units: [tiered('s')] }).units!
+    expect(Object.keys(a!)).toEqual(['id', 'label', 'wave', 'dependsOn', 'declared', 'tier', 'kind', 'audit', 'verdict', 'spec', 'context'])
+    const [b] = accepted({ units: [unit('s')] }).units!
+    expect(Object.keys(b!)).toEqual(['id', 'label', 'wave', 'dependsOn', 'declared', 'tier', 'kind', 'audit', 'verdict', 'spec', 'context'])
+    const [c] = accepted({ units: [tiered('s', { check: null, resource: null, budget: null, investigate: null, delegate: null })] }).units!
+    expect(Object.keys(c!)).toEqual(Object.keys(a!))
+  })
+  test('each new field round-trips', () => {
+    const [u] = accepted({
+      units: [sonnet({
+        check: 'targeted', resource: [' gpu ', 'db-1'], budget: { minutes: 480, attempts: 5, tokens: 5000000 },
+        investigate: { finding: 'slow-db', question: ' why? ', value: 'v', stopWhen: 'found', criterion: 'c' },
+        delegate: { workers: 8, depth: 3 },
+      })],
+    }).units!
+    expect(u).toMatchObject({
+      check: 'targeted', resource: ['gpu', 'db-1'], budget: { minutes: 480, attempts: 5, tokens: 5000000 },
+      investigate: { finding: 'slow-db', question: 'why?', value: 'v', stopWhen: 'found', criterion: 'c' },
+      delegate: { workers: 8, depth: 3 },
+    })
+    expect(accepted({ units: [sonnet({ delegate: { workers: 1 } })] }).units![0]!.delegate).toEqual({ workers: 1 })
+    expect(accepted({ units: [sonnet({ budget: { tokens: 1000 } })] }).units![0]!.budget).toEqual({ tokens: 1000 })
+    for (const scope of ['targeted', 'integration', 'full']) expect(accepted({ units: [unit('s', { check: scope })] }).units![0]!.check).toBe(scope)
+  })
+  test('check and resource are allowed on a unit with no tier', () => {
+    const [u] = accepted({ units: [unit('s', { check: 'full', resource: ['gpu'] })] }).units!
+    expect(u).toMatchObject({ check: 'full', resource: ['gpu'], tier: null })
+  })
+  test('refuses a check outside the three scopes', () => {
+    expect(refused({ units: [tiered('s', { check: 'all' })] })).toBe(`${at}field "check" must be one of targeted, integration, full, got "all"`)
+    expect(refused({ units: [unit('s', { check: 3 })] })).toBe(`${at}field "check" must be one of targeted, integration, full, got 3`)
+  })
+  test('refuses a bad resource list and a repeated name', () => {
+    const bad = (v: unknown, got: string) =>
+      expect(refused({ units: [tiered('s', { resource: v })] })).toBe(`${at}field "resource" must be an array of 1 to 4 resource names (a-z, 0-9 and "-", at most 32 characters), got ${got}`)
+    bad('gpu', '"gpu"')
+    bad([], 'an array')
+    bad(['a', 'b', 'c', 'd', 'e'], 'an array')
+    bad(['Bad'], 'an array')
+    bad(['-x'], 'an array')
+    bad(['a'.repeat(33)], 'an array')
+    bad([7], 'an array')
+    expect(refused({ units: [tiered('s', { resource: ['gpu', ' gpu'] })] })).toBe(`${at}field "resource" names "gpu" twice`)
+  })
+  test('refuses a bad budget', () => {
+    const msg = (got: string) => `${at}field "budget" must be an object with any of minutes (1 to 480), attempts (1 to 5) and tokens (1000 to 5000000), got ${got}`
+    expect(refused({ units: [tiered('s', { budget: 5 })] })).toBe(msg('5'))
+    expect(refused({ units: [tiered('s', { budget: {} })] })).toBe(msg('an object'))
+    expect(refused({ units: [tiered('s', { budget: { hours: 1 } })] })).toBe(msg('an object'))
+    expect(refused({ units: [tiered('s', { budget: { minutes: 0 } })] })).toBe(msg('an object'))
+    expect(refused({ units: [tiered('s', { budget: { minutes: 481 } })] })).toBe(msg('an object'))
+    expect(refused({ units: [tiered('s', { budget: { minutes: 1.5 } })] })).toBe(msg('an object'))
+    expect(refused({ units: [tiered('s', { budget: { attempts: 6 } })] })).toBe(msg('an object'))
+    expect(refused({ units: [tiered('s', { budget: { tokens: 999 } })] })).toBe(msg('an object'))
+    expect(refused({ units: [tiered('s', { budget: { tokens: 5000001 } })] })).toBe(msg('an object'))
+  })
+  test('refuses a bad investigate and one without budget minutes and attempts', () => {
+    const msg = (got: string) => `${at}field "investigate" must be an object with finding, question, value and stopWhen (each at most 200 characters) and optionally criterion, got ${got}`
+    const ok = { finding: 'f1', question: 'q', value: 'v', stopWhen: 's' }
+    expect(refused({ units: [sonnet({ investigate: 'x', budget: full })] })).toBe(msg('"x"'))
+    expect(refused({ units: [sonnet({ investigate: { ...ok, finding: 'Bad id' }, budget: full })] })).toBe(msg('an object'))
+    expect(refused({ units: [sonnet({ investigate: { ...ok, question: '' }, budget: full })] })).toBe(msg('an object'))
+    expect(refused({ units: [sonnet({ investigate: { ...ok, value: 'x'.repeat(201) }, budget: full })] })).toBe(msg('an object'))
+    expect(refused({ units: [sonnet({ investigate: { finding: 'f1', question: 'q', value: 'v' }, budget: full })] })).toBe(msg('an object'))
+    expect(refused({ units: [sonnet({ investigate: { ...ok, criterion: '' }, budget: full })] })).toBe(msg('an object'))
+    expect(refused({ units: [sonnet({ investigate: { ...ok, extra: 1 }, budget: full })] })).toBe(msg('an object'))
+    const needs = `${at}an investigation needs "budget" with both minutes and attempts (requirement: a maximum duration and maximum attempts)`
+    expect(refused({ units: [sonnet({ investigate: ok })] })).toBe(needs)
+    expect(refused({ units: [sonnet({ investigate: ok, budget: { minutes: 5 } })] })).toBe(needs)
+    expect(refused({ units: [sonnet({ investigate: ok, budget: { attempts: 2, tokens: 2000 } })] })).toBe(needs)
+    expect(accepted({ units: [sonnet({ investigate: ok, budget: full })] }).units![0]!.investigate).toEqual(ok)
+  })
+  test('refuses a bad delegate and a haiku delegate', () => {
+    const msg = (got: string) => `${at}field "delegate" must be an object with workers (1 to 8) and optionally depth (1 to 3), got ${got}`
+    expect(refused({ units: [sonnet({ delegate: 2 })] })).toBe(msg('2'))
+    expect(refused({ units: [sonnet({ delegate: {} })] })).toBe(msg('an object'))
+    expect(refused({ units: [sonnet({ delegate: { workers: 0 } })] })).toBe(msg('an object'))
+    expect(refused({ units: [sonnet({ delegate: { workers: 9 } })] })).toBe(msg('an object'))
+    expect(refused({ units: [sonnet({ delegate: { workers: 2, depth: 4 } })] })).toBe(msg('an object'))
+    expect(refused({ units: [sonnet({ delegate: { workers: 2, extra: 1 } })] })).toBe(msg('an object'))
+    expect(refused({ units: [tiered('s', { delegate: { workers: 2 } })] })).toBe(`${at}a haiku unit cannot delegate; give delegate only to a sonnet or opus unit`)
+    expect(accepted({ units: [tiered('s', { tier: 'opus', kind: 'design', audit: auditFor('opus'), delegate: { workers: 2 } })] }).units![0]!.delegate).toEqual({ workers: 2 })
+  })
+  test('budget, investigate and delegate are refused on a unit with no tier', () => {
+    for (const field of ['budget', 'investigate', 'delegate']) {
+      expect(refused({ units: [unit('s', { [field]: { workers: 1 } })] })).toBe(`${at}field "${field}" is only for a unit with a tier`)
+    }
+  })
+  test('checks run after context, in order: check, resource, budget, investigate, delegate', () => {
+    expect(refused({ units: [sonnet({ context: [1], check: 'x' })] })).toContain('field "context"[0]')
+    expect(refused({ units: [sonnet({ check: 'x', resource: 'y', budget: 1 })] })).toContain('field "check"')
+    expect(refused({ units: [sonnet({ resource: 'y', budget: 1 })] })).toContain('field "resource"')
+    expect(refused({ units: [sonnet({ budget: 1, delegate: 1 })] })).toContain('field "budget"')
+    expect(refused({ units: [sonnet({ investigate: 1, delegate: 1, budget: full })] })).toContain('field "investigate"')
+  })
+})
+
+describe('0.18.0: findings and mark', () => {
+  const good = { id: 'f1', class: 'relevant', note: 'a note' }
+  const itemAt = (id: string, i = 0) => `finding "${id}" (findings[${i}]): `
+
+  test('findings and mark are each accepted alone, and the summary counts them', () => {
+    const f = accepted({ findings: [good] })
+    expect(f).toEqual({ findings: [good] })
+    expect(summarizeUpdate(f)).toBe('board updated: 1 finding')
+    const m = accepted({ mark: { a: 'accepted', b: 'failed' } })
+    expect(m).toEqual({ mark: { a: 'accepted', b: 'failed' } })
+    expect(summarizeUpdate(m)).toBe('board updated: 2 marked')
+    expect(summarizeUpdate({ units: [], findings: [{ id: 'f1' }, { id: 'f2' }], mark: { a: 'done' } })).toBe('board updated: 0 units, 2 findings, 1 marked')
+  })
+  test('findings round-trip every field; a known finding may give only id and what changes', () => {
+    expect(accepted({ findings: [
+      { id: ' b1 ', class: 'blocking', note: ' n ', blocks: [' u1 ', 'u2'], state: 'unresolved' },
+      { id: 'f2', state: 'resolved' },
+    ] }).findings).toEqual([
+      { id: 'b1', class: 'blocking', note: 'n', blocks: ['u1', 'u2'], state: 'unresolved' },
+      { id: 'f2', state: 'resolved' },
+    ])
+    for (const klass of ['relevant', 'deferred', 'unverified']) expect(accepted({ findings: [{ id: 'x', class: klass, note: 'n' }] }).findings).toHaveLength(1)
+  })
+  test('refuses findings that are not an array of at most 20', () => {
+    const msg = (got: string) => `field "findings" must be an array of at most 20 findings, got ${got}`
+    expect(refused({ findings: 'x' })).toBe(msg('"x"'))
+    expect(refused({ findings: { id: 'a' } })).toBe(msg('an object'))
+    expect(refused({ findings: Array.from({ length: 21 }, (_, i) => ({ id: `f${i}` })) })).toBe(msg('an array'))
+    expect(accepted({ findings: Array.from({ length: 20 }, (_, i) => ({ id: `f${i}` })) }).findings).toHaveLength(20)
+    expect(accepted({ findings: [] }).findings).toEqual([])
+  })
+  test('refuses a bad finding id', () => {
+    const msg = (got: string, i = 0) => `findings[${i}]: field "id" must be 1 to 32 characters of a-z, 0-9 and "-", starting with a letter or digit, got ${got}`
+    expect(refused({ findings: [{ note: 'n' }] })).toBe(msg('undefined'))
+    expect(refused({ findings: [{ id: 'Bad' }] })).toBe(msg('"Bad"'))
+    expect(refused({ findings: [{ id: '-a' }] })).toBe(msg('"-a"'))
+    expect(refused({ findings: [{ id: 'a'.repeat(33) }] })).toBe(msg(JSON.stringify('a'.repeat(33))))
+    expect(refused({ findings: [good, 5] })).toBe(msg('5', 1))
+  })
+  test('refuses a bad class, note, blocks and state', () => {
+    expect(refused({ findings: [{ id: 'f', class: 'big' }] })).toBe(`${itemAt('f')}field "class" must be one of blocking, relevant, deferred, unverified, got "big"`)
+    const note = `${itemAt('f')}field "note" must be a non-empty string of at most 200 characters, got `
+    expect(refused({ findings: [{ id: 'f', note: '  ' }] })).toBe(`${note}"  "`)
+    expect(refused({ findings: [{ id: 'f', note: 4 }] })).toBe(`${note}4`)
+    expect(refused({ findings: [{ id: 'f', note: 'x'.repeat(201) }] })).toContain(note)
+    const blocks = `${itemAt('f')}field "blocks" must be a non-empty array of unit ids, got `
+    expect(refused({ findings: [{ id: 'f', blocks: 'u' }] })).toBe(`${blocks}"u"`)
+    expect(refused({ findings: [{ id: 'f', blocks: [] }] })).toBe(`${blocks}an array`)
+    expect(refused({ findings: [{ id: 'f', blocks: [''] }] })).toBe(`${blocks}an array`)
+    expect(refused({ findings: [{ id: 'f', state: 'closed' }] })).toBe(`${itemAt('f')}field "state" must be one of open, resolved, unresolved, got "closed"`)
+  })
+  test('blocks belong to a blocking finding, and a blocking one needs them (when class is given)', () => {
+    expect(refused({ findings: [{ id: 'f', class: 'relevant', note: 'n', blocks: ['u'] }] })).toBe(`${itemAt('f')}field "blocks" is only for a blocking finding`)
+    expect(refused({ findings: [{ id: 'f', class: 'blocking', note: 'n' }] })).toBe(`${itemAt('f')}a blocking finding needs "blocks", the unit ids it holds`)
+    expect(accepted({ findings: [{ id: 'f', blocks: ['u'] }] }).findings).toEqual([{ id: 'f', blocks: ['u'] }])
+  })
+  test('refuses a repeated finding id and an unknown finding field', () => {
+    expect(refused({ findings: [good, { id: 'g' }, { id: 'f1' }] })).toBe(`${itemAt('f1', 2)}field "id" repeats findings[0]`)
+    expect(refused({ findings: [{ id: 'f', colour: 1 }] })).toBe(`${itemAt('f')}unknown field "colour"; allowed fields are id, class, note, blocks, state`)
+  })
+  test('refuses a bad mark', () => {
+    const msg = (got: string) => `field "mark" must be an object of 1 to 50 entries {unit id: accepted, rejected, pending, done or failed}, got ${got}`
+    expect(refused({ mark: 'a' })).toBe(msg('"a"'))
+    expect(refused({ mark: ['a'] })).toBe(msg('an array'))
+    expect(refused({ mark: {} })).toBe(msg('an object'))
+    expect(refused({ mark: { a: 'good' } })).toBe(msg('an object'))
+    expect(refused({ mark: { a: 1 } })).toBe(msg('an object'))
+    expect(refused({ mark: { ' ': 'done' } })).toBe(msg('an object'))
+    expect(refused({ mark: Object.fromEntries(Array.from({ length: 51 }, (_, i) => [`u${i}`, 'done'])) })).toBe(msg('an object'))
+    expect(accepted({ mark: Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`u${i}`, 'done'])) }).mark).toBeDefined()
+  })
+  test('the schema and description carry the new fields', () => {
+    const props = BOARD_TOOL_SCHEMA.properties as Record<string, Record<string, unknown>>
+    expect(props.findings).toMatchObject({ type: 'array', maxItems: 20 })
+    expect(props.mark).toMatchObject({ type: 'object', minProperties: 1, maxProperties: 50, additionalProperties: { type: 'string', enum: ['accepted', 'rejected', 'pending', 'done', 'failed'] } })
+    const item = props.findings?.items as { additionalProperties: unknown; required: unknown; properties: Record<string, Record<string, unknown>> }
+    expect(item.additionalProperties).toBe(false)
+    expect(item.required).toEqual(['id'])
+    expect(item.properties.note?.maxLength).toBe(200)
+    const unitProps = ((props.units?.items as Record<string, unknown>).properties) as Record<string, Record<string, unknown>>
+    expect(unitProps.check?.enum).toEqual(['targeted', 'integration', 'full', null])
+    expect(unitProps.resource).toMatchObject({ type: 'array', maxItems: 4 })
+    expect(unitProps.budget).toMatchObject({ additionalProperties: false })
+    expect(unitProps.investigate).toMatchObject({ additionalProperties: false, required: ['finding', 'question', 'value', 'stopWhen'] })
+    expect(unitProps.delegate).toMatchObject({ additionalProperties: false, required: ['workers'] })
+    for (const key of ['check', 'resource', 'budget', 'investigate', 'delegate']) expect('description' in (unitProps[key] ?? {})).toBe(false)
+    expect('description' in (props.findings ?? {})).toBe(false)
+    expect('description' in (props.mark ?? {})).toBe(false)
+    expect(BOARD_TOOL_DESCRIPTION).toContain(' Optional on any unit: check (targeted, integration or full: it validates) and resource (exclusive resources it holds while running); with a tier: budget ({minutes, attempts, tokens}), investigate ({finding, question, value, stopWhen, criterion}: needs budget minutes and attempts) and delegate ({workers, depth}, sonnet or opus: lets its worker start nested workers, off without it).\n- findings: findings of the task to record or change, matched by id: class (blocking, relevant, deferred or unverified), note, blocks (blocking only: the unit ids it holds) and state (open, resolved or unresolved; default open).\n- mark: {unit id: accepted or rejected, or for your own unit pending, done or failed}: sets verdicts and states without resending units.\n')
   })
 })

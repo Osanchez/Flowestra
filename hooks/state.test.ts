@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import type { AgentBox, Board, Routed, TaskKind, TaskSlot, Tier, TierReject, Unit, WorkerModels } from '../types'
+import type { AgentBox, Board, Finding, Routed, TaskKind, TaskSlot, Tier, TierReject, Tokens, Unit, WorkerModels } from '../types'
 import {
   BARRED_TIERS,
   BOARD_SHAPE,
@@ -68,6 +68,13 @@ import {
   prettyModel,
   reconcile,
   resumeCheck,
+  blockingFindingFor,
+  readyUnits,
+  rootOf,
+  settleFindings,
+  unitBudgetState,
+  unitKey,
+  updateRefusal,
   emptyLive,
   liveAtom,
   resetBoard,
@@ -92,7 +99,7 @@ import {
 } from './state'
 import type { BoardUpdate, SpawnRequest } from './state'
 import { ALL_ON } from './models'
-import { WRITE_KINDS } from './policy'
+import { KINDS_BY_TIER, WRITE_KINDS } from './policy'
 
 const T0 = 1_000_000
 const box = (b: Board, id: string): AgentBox => {
@@ -2106,10 +2113,20 @@ test('applySpawn records ranOn from the models; a resumed spawn keeps the old ro
 
 // ---- 0.11.0: nested spawns gated, resumes re-checked, workflow agents marked, boardFreeCheck ----
 
+const N1_TEXT = (who: string) =>
+  `Spawn refused: nested delegation is off for ${who}: an agent may start other agents only when its unit's delegate field allows it. Do the work yourself, and say in your answer what further work needs a worker.`
+/** gateBoard plus unit P (sonnet explore, delegate of 2 workers) carried by the running agent `par`. */
+const nestedBoard = (over: Partial<Unit> = {}, parent: Partial<AgentBox> = {}): Board => {
+  const b: Board = { ...gateBoard(), taskId: 't1' }
+  const units = [...b.units, tiered('P', 'sonnet', { kind: 'explore', delegate: { workers: 2 }, ...over })]
+  const withP: Board = { ...b, units }
+  return { ...withP, ...withAgents(withP, { ...mk('par', 'running', null, 'P'), model: SONNET, ...parent }) }
+}
+
 const NESTED_TEXT_TAIL =
   'Only the orchestrator declares units: finish your own task, and say in your answer what further work needs a worker.'
 
-test('spawnCheck: a nested spawn is held to a covering unit with its own refusal texts', () => {
+test('spawnCheck: a nested spawn is held to a delegating parent unit (0.18.0 N1); the 0.17.3 texts stay exported', () => {
   const b = gateBoard()
   expect(denyNested('n')).toBe(
     `Spawn refused (policy §9): an agent started by another agent must carry out a unit the orchestrator declared, and no unit "n" with a tier, a kind and an audit line is declared. ${NESTED_TEXT_TAIL}`,
@@ -2120,17 +2137,20 @@ test('spawnCheck: a nested spawn is held to a covering unit with its own refusal
   expect(denyBuiltinNested('Explore')).toBe(
     'Spawn refused (policy §1): the built-in type "Explore" is not used under the Model Routing Policy, and only the orchestrator delegates. Finish your own task, and say in your answer what further work needs a worker.',
   )
-  expect(spawnCheck(b, req({ name: 'n', nested: true }))).toBe(denyNested('n'))
-  expect(spawnCheck(b, req({ nested: true, description: 'Nothing matches this' }))).toBe(denyNested(null))
-  expect(spawnCheck(b, req({ name: '', nested: true }))).toBe(denyNested(null))
-  // no parked hint for a nested spawn; a unit with no audit line is not covering
-  expect(spawnCheck(b, req({ name: 'NA', nested: true }))).toBe(denyNested('NA'))
+  // a nested call with no parent that carries a unit: N1 (the covering-unit lookup of 0.17.3 is gone)
+  const none = N1_TEXT('this agent (it carries no unit)')
+  expect(spawnCheck(b, req({ name: 'n', nested: true }))).toBe(none)
+  expect(spawnCheck(b, req({ nested: true, description: 'Nothing matches this' }))).toBe(none)
+  expect(spawnCheck(b, req({ name: '', nested: true }))).toBe(none)
+  expect(spawnCheck(b, req({ name: 'NA', nested: true }))).toBe(none)
   expect(spawnCheck(b, { subagentType: 'Explore', workerTier: null, nested: true })).toBe(denyBuiltinNested('Explore'))
   expect(spawnCheck(b, { subagentType: 'general-purpose', workerTier: null, name: 'H', nested: true })).toBe(denyBuiltinNested('general-purpose'))
-  // a nested tier worker named for a covering unit with the right model passes, and the later checks run
-  expect(spawnCheck(b, req({ name: 'H', nested: true }))).toBeNull()
-  expect(spawnCheck(b, req({ name: 'H', nested: true, model: 'opus' }))).toBe(denyModelOverride('haiku', 'haiku', 'opus'))
-  expect(spawnCheck(b, req({ name: 'R', nested: true, subagentType: 'flowestra:sonnet-worker', workerTier: 'sonnet' }))).toBe(denyRejected('R', 'implement'))
+  // a parent whose unit has delegate: a nested tier worker at or below its tier passes, and the model rule runs
+  const nb = nestedBoard()
+  expect(spawnCheck(nb, req({ name: 'H', nested: true, parentAgentId: 'par' }))).toBeNull()
+  expect(spawnCheck(nb, req({ name: 'H', nested: true, model: 'opus', parentAgentId: 'par' }))).toBe(denyModelOverride('haiku', 'haiku', 'opus'))
+  // R is a declared unit (rejected): covered, so its 0.17.3 text (A10)
+  expect(spawnCheck(nb, sonnetReq({ name: 'R', nested: true, parentAgentId: 'par' }))).toBe(denyRejected('R', 'implement'))
   // the main-loop text is unchanged
   expect(spawnCheck(b, req({ name: 'n' }))).toBe(denyUndeclared('n'))
   expect(spawnCheck(b, { subagentType: 'Explore', workerTier: null })).toBe(denyBuiltin('Explore'))
@@ -2372,4 +2392,502 @@ test('a workflow box of a unit\'s label does not count as a run of that unit for
   // two real runs would refuse; one real run plus the workflow box does not
   expect(spawnCheck(after, req({ name: 'H' }))).toBeNull()
   expect(spawnCheck(second, req({ name: 'H' }))).toBe(denyRetry('H', 'haiku'))
+})
+
+// ---- 0.18.0: gate rules, update rules, findings, budgets, nesting ----
+
+const dtask = (units: Unit[], over: Partial<Board> = {}): Board => ({ ...emptyBoard(T0), taskId: 't1', task: 'Ship it', units, ...over })
+const fnd = (id: string, over: Partial<Finding> = {}): Finding => ({ id, class: 'relevant', note: 'a note', blocks: [], state: 'open', at: T0, ...over })
+const sw = (id: string, over: Partial<Unit> = {}): Unit => tiered(id, 'sonnet', { kind: 'implement', ...over })
+const sx = (id: string, over: Partial<Unit> = {}): Unit => tiered(id, 'sonnet', { kind: 'explore', ...over })
+const sreq = (name: string, over: Partial<SpawnRequest> = {}): SpawnRequest => sonnetReq({ name, ...over })
+const live = (id: string, unitId: string | null, over: Partial<AgentBox> = {}): AgentBox => ({ ...mk(id, 'running', null, unitId), ...over })
+const toks = (input: number, output: number, cacheRead = 0, cacheWrite = 0): Tokens => ({ input, output, cacheRead, cacheWrite, requests: 1 })
+const boardWith = (b: Board, ...boxes: AgentBox[]): Board => ({ ...b, ...withAgents(b, ...boxes) })
+const runs = (b: Board, key: string, attempts: number, firstAt = T0, raises = 0): Board => ({ ...b, unitRuns: { ...(b.unitRuns ?? {}), [key]: { firstAt, attempts, raises } } })
+
+test('N0: a lead type for a unit with no delegate is refused; with delegate it passes', () => {
+  const b = dtask([sw('S'), sw('D', { delegate: { workers: 2 } })])
+  expect(spawnCheck(b, sreq('S', { lead: true }))).toBe(
+    'Spawn refused: flowestra:sonnet-lead is only for a unit whose delegate field allows nested workers. Spawn flowestra:sonnet-worker; Flowestra starts the lead type itself when delegate is set.',
+  )
+  expect(spawnCheck(b, sreq('D', { lead: true }))).toBeNull()
+  expect(spawnCheck(b, sreq('S'))).toBeNull()
+})
+
+test('G-FND: a blocking finding holds the units it names and their dependants (transitively), not independent units', () => {
+  const units = [sw('A'), sw('B', { dependsOn: ['A'] }), sw('C'), sw('D', { dependsOn: ['B'] })]
+  const b = dtask(units, { findings: [fnd('f1', { class: 'blocking', note: 'schema is wrong', blocks: ['A'] })] })
+  const text = (id: string) =>
+    `Spawn refused: unit "${id}" is held by blocking finding "f1" (schema is wrong). Independent units may start; send the finding with state resolved once it is settled.`
+  expect(spawnCheck(b, sreq('A'))).toBe(text('A'))
+  expect(spawnCheck(b, sreq('B'))).toBe(text('B'))
+  expect(spawnCheck(b, sreq('D'))).toBe(text('D'))
+  expect(spawnCheck(b, sreq('C'))).toBeNull()
+  // resolved, unresolved or non-blocking findings hold nothing
+  for (const over of [{ state: 'resolved' as const }, { state: 'unresolved' as const }, { class: 'relevant' as const }]) {
+    const other = dtask(units, { findings: [fnd('f1', { class: 'blocking', blocks: ['A'], ...over })] })
+    expect(spawnCheck(other, sreq('A'))).toBeNull()
+  }
+  expect(blockingFindingFor(b, units[3]!)?.id).toBe('f1')
+  expect(blockingFindingFor(b, units[2]!)).toBeNull()
+})
+
+test('G-INV1-4: investigating a finding the task has not recorded, a deferred, a settled one, or one two units failed on', () => {
+  const inv = (id: string, finding = 'f1'): Unit => sx(id, { investigate: { finding, question: 'q', value: 'v', stopWhen: 's' } })
+  const t = 't1'
+  expect(spawnCheck(dtask([inv('I')]), sreq('I'))).toBe(
+    `Spawn refused: unit "I" investigates finding "f1", which task "${t}" has not recorded. Record it with AgentBoard findings first.`,
+  )
+  expect(spawnCheck(dtask([inv('I')], { findings: [fnd('f1', { class: 'deferred' })] }), sreq('I'))).toBe(
+    'Spawn refused: finding "f1" is deferred: it is recorded, not worked on, in this task. Change its class first if it now matters, or carry on.',
+  )
+  for (const state of ['resolved', 'unresolved'] as const) {
+    expect(spawnCheck(dtask([inv('I')], { findings: [fnd('f1', { state })] }), sreq('I'))).toBe(
+      `Spawn refused: finding "f1" is ${state}. Send it with state open first if it must be investigated again.`,
+    )
+  }
+  // two other units failed: one rejected, one in the finding's settledBy (A5)
+  const units = [inv('I'), inv('X1', 'f1'), inv('X2', 'f1')]
+  units[1] = { ...units[1]!, verdict: 'rejected' }
+  const b = dtask(units, { findings: [fnd('f1', { settledBy: ['X2'] })] })
+  expect(spawnCheck(b, sreq('I'))).toBe(
+    'Spawn refused: finding "f1" has had 2 unsuccessful investigations (units X1, X2). It stays unresolved: continue independent work, or ask the user.',
+  )
+  // one failure is not enough
+  const one = dtask([inv('I'), { ...inv('X1'), verdict: 'rejected' }], { findings: [fnd('f1')] })
+  expect(spawnCheck(one, sreq('I'))).toBeNull()
+})
+
+test('G-BUD1-3: attempts, minutes and tokens of a unit refuse another spawn; a resume is refused last', () => {
+  const tail = 'Record its result as it stands (its finding unresolved, if it has one) and continue independent work.'
+  const b1 = runs(dtask([sw('S', { budget: { attempts: 2 } })]), 't1:S', 2)
+  expect(spawnCheck(b1, sreq('S'))).toBe(`Spawn refused: unit "S" has used its 2 attempt(s). ${tail}`)
+  expect(spawnCheck(runs(dtask([sw('S', { budget: { attempts: 2 } })]), 't1:S', 1), sreq('S'))).toBeNull()
+
+  const b2 = runs(dtask([sw('S', { budget: { minutes: 10 } })]), 't1:S', 1, T0)
+  expect(spawnCheck(b2, sreq('S', { now: T0 + 10 * 60000 }))).toBe(`Spawn refused: unit "S" is past its 10-minute budget. ${tail}`)
+  expect(spawnCheck(b2, sreq('S', { now: T0 + 10 * 60000 - 1 }))).toBeNull()
+  expect(spawnCheck(b2, sreq('S'))).toBeNull() // no clock given: the rule is skipped
+
+  // tokens: input + cacheWrite + output of the unit's boxes and the boxes nested under it, cache reads left out
+  const t3 = dtask([sw('S', { budget: { tokens: 1000 } })])
+  const done = { ...mk('a', 'done', T0, 'S'), tokens: toks(400, 100, 900000, 100) }
+  const nested = { ...mk('n', 'done', T0), nestedUnder: 't1:S', tokens: toks(400, 100) }
+  expect(spawnCheck(boardWith(t3, done), sreq('S'))).toBeNull() // 600
+  expect(spawnCheck(boardWith(t3, done, nested), sreq('S'))).toBe(`Spawn refused: unit "S" has used its 1000-token budget. ${tail}`)
+
+  // a resume gets the three budget rules, after the older resume checks
+  const r = boardWith(runs(dtask([sw('S', { budget: { attempts: 1 } })]), 't1:S', 1), { ...mk('w1', 'done', T0, 'S'), routed: { tier: 'sonnet', kind: 'implement', audit: 'a' }, model: SONNET })
+  expect(spawnCheck(r, { ...sonnetReq(), resume: true, resumeOf: 'w1' })).toBe(`Spawn refused: unit "S" has used its 1 attempt(s). ${tail}`)
+  const rejected = { ...r, units: [{ ...r.units[0]!, verdict: 'rejected' as const }] }
+  expect(spawnCheck(rejected, { ...sonnetReq(), resume: true, resumeOf: 'w1' })).toBe(denyResumeRejected('S', 'implement'))
+  expect(resumeCheck(boardWith(runs(dtask([sw('S', { budget: { minutes: 1 } })]), 't1:S', 1), { ...mk('w1', 'done', T0, 'S'), routed: { tier: 'sonnet', kind: 'implement', audit: 'a' } }), { resumeOf: 'w1', now: T0 + 60000 })).toContain('is past its 1-minute budget')
+})
+
+test('G-RES: a running unit that shares a resource holds the spawn; a finished one does not', () => {
+  const b = dtask([sw('A', { resource: ['db', 'port'] }), sw('B', { resource: ['port'] }), sw('C', { resource: ['other'] })])
+  const text = 'Spawn refused: unit "B" needs resource "port", which unit "A" holds while it runs. Start independent units now and spawn this one when "A" finishes.'
+  expect(spawnCheck(boardWith(b, live('a', 'A')), sreq('B'))).toBe(text)
+  expect(spawnCheck(boardWith(b, live('a', 'A')), sreq('C'))).toBeNull()
+  expect(spawnCheck(boardWith(b, { ...mk('a', 'done', T0, 'A') }), sreq('B'))).toBeNull()
+  // a child nested under A holds A's resource; a unit of a parked task does too
+  expect(spawnCheck(boardWith(b, { ...mk('n', 'running'), nestedUnder: 't1:A' }), sreq('B'))).toBe(text)
+  const parked = { ...b, parked: [slot('t2', { units: [sw('A', { resource: ['port'] })] })] }
+  expect(spawnCheck(boardWith(parked, { ...live('p', 'A'), taskId: 't2' }), sreq('B'))).toBe(text)
+})
+
+test('G-CHK: an integration or full check waits for running writers; a targeted check does not', () => {
+  const b = dtask([sw('W1'), sw('W2'), sx('R'), sw('CHK', { check: 'full' }), sw('IT', { check: 'integration' }), sw('TG', { check: 'targeted' })])
+  const running = boardWith(b, live('a', 'W1'), live('b', 'W2'), live('c', 'R'))
+  expect(spawnCheck(running, sreq('CHK'))).toBe(
+    'Spawn refused: unit "CHK" is a full check and unit(s) W1, W2 are still writing. Nothing is tested against partial work: start independent units now and spawn the check when they finish.',
+  )
+  expect(spawnCheck(running, sreq('IT'))).toContain('"IT" is a integration check')
+  expect(spawnCheck(running, sreq('TG'))).toBeNull()
+  expect(spawnCheck(boardWith(b, live('c', 'R')), sreq('CHK'))).toBeNull()
+})
+
+test('G-DUP: a brief identical to a running agent\'s is refused; a finished agent\'s is not', () => {
+  const b = dtask([sw('S'), sw('T')])
+  const text = 'Spawn refused: this brief is identical to the one agent a1 (unit "S") is running now. Wait for its result or message it; a different task needs a different brief.'
+  expect(spawnCheck(boardWith(b, live('a1', 'S', { briefHash: 'h1' })), sreq('T', { briefHash: 'h1' }))).toBe(text)
+  expect(spawnCheck(boardWith(b, live('a1', 'S', { briefHash: 'h1' })), sreq('T', { briefHash: 'h2' }))).toBeNull()
+  expect(spawnCheck(boardWith(b, { ...mk('a1', 'done', T0, 'S'), briefHash: 'h1' }), sreq('T', { briefHash: 'h1' }))).toBeNull()
+})
+
+test('G-SEC: a brief missing sections is refused, the names joined with commas and "and"', () => {
+  const b = dtask([sw('S')])
+  const text = (list: string) =>
+    `Spawn refused (policy §5): the brief has no ${list} section. Every brief states TASK, SCOPE, ACCEPTANCE (or TARGETS or DELIVERABLE), CHECK and STOP WHEN, each on a line of its own; workers see only the brief.`
+  expect(spawnCheck(b, sreq('S', { briefMissing: ['TASK'] }))).toBe(text('TASK'))
+  expect(spawnCheck(b, sreq('S', { briefMissing: ['TASK', 'SCOPE'] }))).toBe(text('TASK and SCOPE'))
+  expect(spawnCheck(b, sreq('S', { briefMissing: ['TASK', 'SCOPE', 'CHECK'] }))).toBe(text('TASK, SCOPE and CHECK'))
+  expect(spawnCheck(b, sreq('S', { briefMissing: [] }))).toBeNull()
+})
+
+test('G-LEN: a brief of more than 60,000 characters is refused; 60,000 passes', () => {
+  const b = dtask([sw('S')])
+  expect(spawnCheck(b, sreq('S', { briefChars: 60001 }))).toBe(
+    'Spawn refused: the brief is 60001 characters with its context inlined; at most 60,000. Name sections (path#heading) or journal entries instead of whole files.',
+  )
+  expect(spawnCheck(b, sreq('S', { briefChars: 60000 }))).toBeNull()
+})
+
+test('A3: G-DUP, G-SEC and G-LEN apply only to Flowestra worker and lead types; other types keep their 0.17.3 path', () => {
+  const b = boardWith(dtask([tiered('H')]), live('a1', 'H', { briefHash: 'h1' }))
+  const bad = { briefMissing: ['TASK'], briefChars: 99999, briefHash: 'h1' }
+  // an exempt type and a workflow agent pass
+  expect(spawnCheck(b, { subagentType: 'statusline-setup', workerTier: null, ...bad })).toBeNull()
+  expect(spawnCheck(b, { subagentType: 'Explore', workerTier: null, workflow: true, ...bad })).toBeNull()
+  // another agent type covered by a unit with its model named passes too
+  expect(spawnCheck(b, { subagentType: 'my:agent', workerTier: null, name: 'H', model: 'haiku', ...bad })).toBeNull()
+  // the same brief from a Flowestra worker is refused
+  expect(spawnCheck(b, req({ name: 'H', ...bad }))).toContain('this brief is identical')
+  // a refused built-in keeps its own text
+  expect(spawnCheck(b, { subagentType: 'Explore', workerTier: null, ...bad })).toBe(denyBuiltin('Explore'))
+})
+
+test('existing rules keep priority over the new ones', () => {
+  const rej = tiered('R', 'sonnet', { kind: 'implement', verdict: 'rejected', budget: { attempts: 1 } })
+  const b = runs(dtask([rej], { findings: [fnd('f1', { class: 'blocking', blocks: ['R'] })] }), 't1:R', 1)
+  expect(spawnCheck(b, sreq('R', { briefMissing: ['TASK'], briefChars: 70000 }))).toBe(denyRejected('R', 'implement'))
+  // wrong worker tier before a held unit
+  expect(spawnCheck(dtask([sw('S')], { findings: [fnd('f1', { class: 'blocking', blocks: ['S'] })] }), req({ name: 'S' }))).toBe(denyWrongWorker('S', 'sonnet', 'haiku'))
+  // a context that did not resolve before a brief rule
+  expect(spawnCheck(dtask([sw('S')]), sreq('S', { contextMissing: 'x', briefMissing: ['TASK'] }))).toBe(denyContext('S', 'x'))
+  // new rules in their order: held before budget, budget before brief
+  const held = runs(dtask([sw('S', { budget: { attempts: 1 } })], { findings: [fnd('f1', { class: 'blocking', blocks: ['S'] })] }), 't1:S', 1)
+  expect(spawnCheck(held, sreq('S'))).toContain('is held by blocking finding')
+})
+
+test('N1: a nested spawn needs a parent whose root unit has delegate', () => {
+  const b = nestedBoard()
+  expect(spawnCheck(b, req({ nested: true, parentAgentId: 'ghost' }))).toBe(N1_TEXT('this agent (it carries no unit)'))
+  expect(spawnCheck(b, req({ nested: true }))).toBe(N1_TEXT('this agent (it carries no unit)'))
+  const plain = boardWith(b, live('x', 'S'))
+  expect(spawnCheck(plain, req({ nested: true, parentAgentId: 'x' }))).toBe(N1_TEXT('unit "S"'))
+  // a parent nested under a delegating unit has that unit as its root
+  const child = boardWith(b, { ...mk('kid', 'running'), nestedUnder: 't1:P', level: 2, model: HAIKU })
+  expect(rootOf(child, box(child, 'kid'))?.key).toBe('t1:P')
+  expect(rootOf(child, box(child, 'par'))?.unit.id).toBe('P')
+  expect(rootOf(child, box(child, 'ghost' in child.agents ? 'ghost' : 'kid'))?.unit.id).toBe('P')
+  expect(rootOf(b, mk('free', 'running'))).toBeNull()
+})
+
+test('N2: a nested call that is not a Flowestra tier worker or lead type is refused', () => {
+  const b = nestedBoard()
+  const text = 'Spawn refused: a nested worker must be a Flowestra tier worker (flowestra:haiku-worker, flowestra:sonnet-worker or flowestra:opus-worker) at or below unit "P"\'s tier (sonnet).'
+  expect(spawnCheck(b, { subagentType: 'my:agent', workerTier: null, nested: true, parentAgentId: 'par', model: 'haiku' })).toBe(text)
+})
+
+test('N3: a child above the root unit\'s tier, or an opus child of a writing root, is refused', () => {
+  const text = (tier: string) =>
+    `Spawn refused: a nested worker must be a Flowestra tier worker (flowestra:haiku-worker, flowestra:sonnet-worker or flowestra:opus-worker) at or below unit "P"'s tier (${tier}).`
+  const b = nestedBoard()
+  expect(spawnCheck(b, req({ subagentType: 'flowestra:opus-worker', workerTier: 'opus', nested: true, parentAgentId: 'par' }))).toBe(text('sonnet'))
+  const writing = nestedBoard({ tier: 'opus', kind: 'implement' }, { model: OPUS })
+  expect(spawnCheck(writing, req({ subagentType: 'flowestra:opus-worker', workerTier: 'opus', nested: true, parentAgentId: 'par' }))).toBe(text('opus'))
+  const designing = nestedBoard({ tier: 'opus', kind: 'design' }, { model: OPUS })
+  expect(spawnCheck(designing, req({ subagentType: 'flowestra:opus-worker', workerTier: 'opus', nested: true, parentAgentId: 'par' }))).toBeNull()
+})
+
+test('N4: a nested child whose tier has no model on, or that is given another model, gets the model texts', () => {
+  const b = nestedBoard()
+  const off: WorkerModels = { opus: 'opus', sonnet: 'sonnet', haiku: null }
+  expect(spawnCheck(b, req({ nested: true, parentAgentId: 'par', models: off }))).toBe(denyUnavailableWorker('haiku', off))
+  expect(spawnCheck(b, req({ nested: true, parentAgentId: 'par', model: 'sonnet' }))).toBe(denyModelOverride('haiku', 'haiku', 'sonnet'))
+})
+
+test('N5: a child below the allowed depth is refused; delegate.depth and the setting both cap it', () => {
+  const text = (d: number) => `Spawn refused: unit "P" allows nested workers ${d} level(s) below its worker, and this agent is at that depth. Do the work yourself.`
+  const one = nestedBoard({}, { level: 2 })
+  expect(spawnCheck(one, req({ nested: true, parentAgentId: 'par' }))).toBe(text(1))
+  expect(spawnCheck(nestedBoard(), req({ nested: true, parentAgentId: 'par' }))).toBeNull() // the worker is level 1, its child level 2
+  const deep = nestedBoard({ delegate: { workers: 2, depth: 3 } }, { level: 2 })
+  expect(spawnCheck(deep, req({ nested: true, parentAgentId: 'par', nestedDepthMax: 2 }))).toBeNull()
+  const deeper = nestedBoard({ delegate: { workers: 2, depth: 3 } }, { level: 3 })
+  expect(spawnCheck(deeper, req({ nested: true, parentAgentId: 'par', nestedDepthMax: 2 }))).toBe(text(2))
+  expect(spawnCheck(deep, req({ nested: true, parentAgentId: 'par' }))).toBe(text(1))
+})
+
+test('N6: the root unit may start at most delegate.workers nested workers', () => {
+  const b = boardWith(nestedBoard(), { ...mk('k1', 'done', T0), nestedUnder: 't1:P' }, { ...mk('k2', 'running'), nestedUnder: 't1:P' })
+  expect(spawnCheck(b, req({ nested: true, parentAgentId: 'par' }))).toBe('Spawn refused: unit "P" may start at most 2 nested worker(s) and has started them. Do the rest yourself.')
+  const one = boardWith(nestedBoard(), { ...mk('k1', 'done', T0), nestedUnder: 't1:P' })
+  expect(spawnCheck(one, req({ nested: true, parentAgentId: 'par' }))).toBeNull()
+})
+
+test('N7: a nested spawn is refused when the root unit is past its minutes or tokens', () => {
+  const tail = 'Record its result as it stands (its finding unresolved, if it has one) and continue independent work.'
+  const m = runs(nestedBoard({ budget: { minutes: 5 } }), 't1:P', 1, T0)
+  expect(spawnCheck(m, req({ nested: true, parentAgentId: 'par', now: T0 + 300000 }))).toBe(`Spawn refused: unit "P" is past its 5-minute budget. ${tail}`)
+  expect(spawnCheck(m, req({ nested: true, parentAgentId: 'par', now: T0 + 299999 }))).toBeNull()
+  const t = nestedBoard({ budget: { tokens: 100 } }, { tokens: toks(60, 50) })
+  expect(spawnCheck(t, req({ nested: true, parentAgentId: 'par' }))).toBe(`Spawn refused: unit "P" has used its 100-token budget. ${tail}`)
+  // attempts are not a nested rule
+  expect(spawnCheck(runs(nestedBoard({ budget: { attempts: 1 } }), 't1:P', 5), req({ nested: true, parentAgentId: 'par' }))).toBeNull()
+})
+
+test('N8: a nested Flowestra worker is held by G-DUP, G-SEC and G-LEN', () => {
+  const b = boardWith(nestedBoard(), live('other', 'P', { briefHash: 'h9' }))
+  const nested = { nested: true, parentAgentId: 'par' }
+  expect(spawnCheck(b, req({ ...nested, briefHash: 'h9' }))).toContain('this brief is identical to the one agent other (unit "P")')
+  expect(spawnCheck(b, req({ ...nested, briefMissing: ['STOP WHEN'] }))).toContain('the brief has no STOP WHEN section')
+  expect(spawnCheck(b, req({ ...nested, briefChars: 60001 }))).toContain('the brief is 60001 characters')
+})
+
+// ---- the update-time rules ----
+
+const ut = (id: string, over: Partial<Unit> = {}): Unit => tiered(id, 'sonnet', { kind: 'implement', ...over })
+
+test('U1: mark names a unit the task does not have (units of the same update count)', () => {
+  const b = dtask([ut('A')])
+  expect(updateRefusal(b, { mark: { Z: 'accepted' } })).toBe('field "mark": unit "Z" is not a unit of task "t1"')
+  expect(updateRefusal(b, { units: [ut('A'), ut('Z')], mark: { Z: 'accepted' } })).toBeNull()
+  expect(updateRefusal(b, { taskId: 't9', mark: { A: 'accepted' } })).toBe('field "mark": unit "A" is not a unit of task "t9"')
+})
+
+test('U2: accepted or rejected needs a tier; pending, done or failed needs none', () => {
+  const b = dtask([ut('A'), unit('N')])
+  expect(updateRefusal(b, { mark: { N: 'accepted' } })).toBe('field "mark": unit "N" has no tier; mark it pending, done or failed')
+  expect(updateRefusal(b, { mark: { A: 'done' } })).toBe('field "mark": unit "A" has a tier; mark it accepted or rejected')
+  expect(updateRefusal(b, { mark: { A: 'accepted', N: 'done' } })).toBeNull()
+})
+
+test('U3: a new finding needs class and note; a known one may be patched by state alone', () => {
+  const b = dtask([ut('A')], { findings: [fnd('f1')] })
+  expect(updateRefusal(b, { findings: [{ id: 'f2', class: 'relevant' }] })).toBe('finding "f2": a new finding needs class and note')
+  expect(updateRefusal(b, { findings: [{ id: 'f2', note: 'n' }] })).toBe('finding "f2": a new finding needs class and note')
+  expect(updateRefusal(b, { findings: [{ id: 'f1', state: 'resolved' }] })).toBeNull()
+  expect(updateRefusal(b, { findings: [{ id: 'f2', class: 'relevant', note: 'n' }] })).toBeNull()
+})
+
+test('U4: blocks names a unit that is not in the task after the update', () => {
+  const b = dtask([ut('A')])
+  expect(updateRefusal(b, { findings: [{ id: 'f1', class: 'blocking', note: 'n', blocks: ['A', 'Q'] }] })).toBe(
+    'finding "f1": field "blocks" names "Q", which is not a unit of task "t1"',
+  )
+  expect(updateRefusal(b, { units: [ut('A'), ut('Q')], findings: [{ id: 'f1', class: 'blocking', note: 'n', blocks: ['Q'] }] })).toBeNull()
+})
+
+test('U5: a task holds at most 50 findings', () => {
+  const many = Array.from({ length: 50 }, (_, i) => fnd(`f${i}`))
+  const b = dtask([ut('A')], { findings: many })
+  expect(updateRefusal(b, { findings: [{ id: 'extra', class: 'relevant', note: 'n' }] })).toBe(
+    'field "findings": task "t1" would hold 51 findings; at most 50 are kept per task',
+  )
+  expect(updateRefusal(b, { findings: [{ id: 'f3', note: 'changed' }] })).toBeNull()
+})
+
+test('U6: a unit that investigates a finding the task lacks is refused; one recorded in the same update is fine', () => {
+  const inv = (finding: string) => ut('I', { investigate: { finding, question: 'q', value: 'v', stopWhen: 's' } })
+  const b = dtask([ut('A')])
+  expect(updateRefusal(b, { units: [inv('f1')] })).toBe('unit "I": investigate.finding "f1" is not a finding of task "t1"; record it in findings first')
+  expect(updateRefusal(b, { units: [inv('f1')], findings: [{ id: 'f1', class: 'relevant', note: 'n' }] })).toBeNull()
+})
+
+test('U7: a verdict on a check whose result is not in yet is refused (by units or by mark); one that is done passes', () => {
+  const chk = ut('C', { check: 'full' })
+  const text = (state: string) => `unit "C" is a check whose result is not in yet (its worker is ${state}); send its verdict once the result is in`
+  const running = boardWith(dtask([chk]), live('c', 'C'))
+  expect(updateRefusal(running, { mark: { C: 'accepted' } })).toBe(text('running'))
+  expect(updateRefusal(running, { units: [{ ...chk, verdict: 'rejected' }] })).toBe(text('running'))
+  expect(updateRefusal(dtask([chk]), { mark: { C: 'accepted' } })).toBe(text('ready'))
+  const finished = boardWith(dtask([chk]), { ...mk('c', 'done', T0, 'C') })
+  expect(updateRefusal(finished, { mark: { C: 'accepted' } })).toBeNull()
+  // a verdict already set is not new; a unit without a check is never held
+  const already = boardWith(dtask([{ ...chk, verdict: 'accepted' }]), live('c', 'C'))
+  expect(updateRefusal(already, { units: already.units })).toBeNull()
+  expect(updateRefusal(boardWith(dtask([ut('P')]), live('p', 'P')), { mark: { P: 'accepted' } })).toBeNull()
+})
+
+test('U8: a second raise of a started unit\'s budget is refused; the first is allowed and counted', () => {
+  const text = 'unit "A": its budget was already raised once after it started; record what it found (its finding unresolved, if it has one) or ask the user to extend it'
+  const base = dtask([ut('A', { budget: { minutes: 10, attempts: 2 } })])
+  const first = runs(base, 't1:A', 1, T0, 0)
+  expect(updateRefusal(first, { units: [ut('A', { budget: { minutes: 20, attempts: 2 } })] })).toBeNull()
+  const raised = applyBoardUpdate(first, { units: [ut('A', { budget: { minutes: 20, attempts: 2 } })] }, T0 + 5)
+  expect(raised.unitRuns?.['t1:A']).toEqual({ firstAt: T0, attempts: 1, raises: 1 })
+  expect(updateRefusal(raised, { units: [ut('A', { budget: { minutes: 30, attempts: 2 } })] })).toBe(text)
+  // lowering, equal, or an unstarted unit is not a raise
+  expect(updateRefusal(raised, { units: [ut('A', { budget: { minutes: 5, attempts: 2 } })] })).toBeNull()
+  expect(updateRefusal(base, { units: [ut('A', { budget: { minutes: 99 } })] })).toBeNull()
+  const none = applyBoardUpdate(base, { units: [ut('A', { budget: { minutes: 20, attempts: 2 } })] }, T0)
+  expect(none.unitRuns).toBeUndefined()
+})
+
+// ---- reducers ----
+
+test('mark gives the same board as resending the units with the verdict', () => {
+  const b0 = applyBoardUpdate(emptyBoard(T0), { taskId: 't1', units: [ut('A'), ut('B'), unit('N')] }, T0)
+  const viaMark = applyBoardUpdate(b0, { mark: { A: 'rejected', B: 'accepted', N: 'done' } }, T0 + 1)
+  const viaUnits = applyBoardUpdate(b0, { units: [{ ...ut('A'), verdict: 'rejected' }, { ...ut('B'), verdict: 'accepted' }, { ...unit('N'), declared: 'done' }] }, T0 + 1)
+  expect(viaMark).toEqual(viaUnits)
+  expect(viaMark.rejects).toEqual([{ unitId: 'A', tier: 'sonnet', kind: 'implement', taskId: 't1' }])
+  // a later accepted withdraws the reject, as a resent unit does
+  const back = applyBoardUpdate(viaMark, { mark: { A: 'accepted' } }, T0 + 2)
+  expect(back.rejects).toEqual([])
+  // marking a unit of a parked task addresses it first
+  const other = applyBoardUpdate(b0, { taskId: 't2', units: [ut('Z')] }, T0 + 3)
+  const marked = applyBoardUpdate(other, { taskId: 't1', mark: { A: 'accepted' } }, T0 + 4)
+  expect(marked.taskId).toBe('t1')
+  expect(marked.units.find(u => u.id === 'A')?.verdict).toBe('accepted')
+})
+
+test('findings: new ones open at now, known ones merged, blocks cleared when the class leaves blocking, order kept by at', () => {
+  const b0 = applyBoardUpdate(emptyBoard(T0), { taskId: 't1', units: [ut('A')] }, T0)
+  const b1 = applyBoardUpdate(b0, { findings: [{ id: 'f1', class: 'blocking', note: 'n1', blocks: ['A'] }] }, T0 + 10)
+  expect(b1.findings).toEqual([{ id: 'f1', class: 'blocking', note: 'n1', blocks: ['A'], state: 'open', at: T0 + 10 }])
+  const b2 = applyBoardUpdate(b1, { findings: [{ id: 'f2', class: 'relevant', note: 'n2' }, { id: 'f1', note: 'changed' }] }, T0 + 20)
+  expect(b2.findings?.map(f => [f.id, f.at, f.note])).toEqual([['f1', T0 + 10, 'changed'], ['f2', T0 + 20, 'n2']])
+  expect(b2.findings?.[0]?.blocks).toEqual(['A'])
+  const b3 = applyBoardUpdate(b2, { findings: [{ id: 'f1', class: 'deferred', state: 'unresolved' }] }, T0 + 30)
+  expect(b3.findings?.[0]).toEqual({ id: 'f1', class: 'deferred', note: 'changed', blocks: [], state: 'unresolved', at: T0 + 10 })
+  // findings stay with their task across a switch and a reopen
+  const away = applyBoardUpdate(b3, { taskId: 't2' }, T0 + 40)
+  expect(away.findings).toBeUndefined()
+  expect(slotOf(away, 't1')?.findings?.length).toBe(2)
+  expect(applyBoardUpdate(away, { taskId: 't1' }, T0 + 50).findings?.length).toBe(2)
+})
+
+test('objective: the task line when the phase first reaches executing (update or spawn), never cleared or reset', () => {
+  const b0 = applyBoardUpdate(emptyBoard(T0), { taskId: 't1', task: 'Build the thing', phase: 'design', units: [ut('A')] }, T0)
+  expect(b0.objective).toBeUndefined()
+  const b1 = applyBoardUpdate(b0, { phase: 'executing' }, T0 + 1)
+  expect(b1.objective).toBe('Build the thing')
+  const b2 = applyBoardUpdate(b1, { task: 'Renamed', phase: 'review' }, T0 + 2)
+  expect(b2.objective).toBe('Build the thing')
+  expect(applyBoardUpdate(b2, { task: 'Renamed again', phase: 'executing' }, T0 + 3).objective).toBe('Build the thing')
+  // the spawn's phase bump counts too
+  const s = applySpawn(applyBoardUpdate(emptyBoard(T0), { taskId: 't1', task: 'Via spawn', phase: 'design', units: [ut('A')] }, T0), { agentId: 'a1', name: 'A', subagentType: 'flowestra:sonnet-worker', model: SONNET }, T0 + 1)
+  expect(s.phase).toBe('executing')
+  expect(s.objective).toBe('Via spawn')
+  // a parked task keeps its own
+  const parked = applyBoardUpdate(b2, { taskId: 't2', task: 'Second' }, T0 + 4)
+  expect(parked.objective).toBeUndefined()
+  expect(slotOf(parked, 't1')?.objective).toBe('Build the thing')
+})
+
+test('applySpawn: unitRuns count fresh spawns and resumes, nested children get a routing, a hash and a level', () => {
+  const b0 = applyBoardUpdate(emptyBoard(T0), { taskId: 't1', units: [ut('A'), sx('P', { delegate: { workers: 2 } })] }, T0)
+  const one = applySpawn(b0, { agentId: 'a1', name: 'A', subagentType: 'flowestra:sonnet-worker', model: SONNET, briefHash: 'hh' }, T0 + 5)
+  expect(one.unitRuns?.['t1:A']).toEqual({ firstAt: T0 + 5, attempts: 1, raises: 0 })
+  expect(box(one, 'a1').briefHash).toBe('hh')
+  const two = applySpawn(one, { agentId: 'a2', name: 'A', subagentType: 'flowestra:sonnet-worker', model: SONNET }, T0 + 50)
+  expect(two.unitRuns?.['t1:A']).toEqual({ firstAt: T0 + 5, attempts: 2, raises: 0 })
+  const resumed = applySpawn(two, { agentId: 'a1', subagentType: 'flowestra:sonnet-worker', resumed: true }, T0 + 60)
+  expect(resumed.unitRuns?.['t1:A']?.attempts).toBe(3)
+  expect(box(resumed, 'a1').briefHash).toBe('hh')
+  // ungated and unlinked spawns are not attempts
+  const wf = applySpawn(b0, { agentId: 'w', name: 'A', subagentType: 'x', ungated: { why: 'workflow' } }, T0 + 1)
+  expect(wf.unitRuns).toBeUndefined()
+  // a nested child: no unit, routed under the root, never relinked by a later units update
+  const n = applySpawn(one, { agentId: 'n1', name: 'A', description: 'Find it', subagentType: 'flowestra:haiku-worker', model: HAIKU, nestedUnder: 't1:P', level: 2, childTier: 'haiku', briefHash: 'nh', parentAgentId: 'par' }, T0 + 70)
+  const nb = box(n, 'n1')
+  expect(nb.unitId).toBeNull()
+  expect(nb.ungated).toBeNull()
+  expect(nb.nestedUnder).toBe('t1:P')
+  expect(nb.level).toBe(2)
+  expect(nb.briefHash).toBe('nh')
+  expect(nb.routed).toEqual({ tier: 'haiku', kind: 'explore' in {} ? 'explore' : KINDS_BY_TIER.haiku.includes('explore') ? 'explore' : KINDS_BY_TIER.haiku[0]!, audit: `nested under unit P: ${auditFor('sonnet')}`, ranOn: 'haiku' })
+  expect(n.unitRuns).toEqual(one.unitRuns)
+  expect(box(applyBoardUpdate(n, { units: n.units }, T0 + 80), 'n1').unitId).toBeNull()
+  expect(auditIssue(n, nb)).toBe('none')
+  // a long root audit is cut to 500 characters
+  const long = applyBoardUpdate(b0, { units: [sx('P', { delegate: { workers: 1 }, audit: 'x'.repeat(900) })] }, T0)
+  const ln = applySpawn(long, { agentId: 'n2', subagentType: 'flowestra:haiku-worker', nestedUnder: 't1:P', level: 2, childTier: 'haiku' }, T0)
+  expect(box(ln, 'n2').routed?.audit.length).toBe(500)
+})
+
+test('settleFindings (A5): rejected, declared failed, or past minutes or tokens with no verdict and no live agent; never attempts alone, never accepted', () => {
+  const inv = (id: string, over: Partial<Unit> = {}): Unit => sx(id, { investigate: { finding: 'f1', question: 'q', value: 'v', stopWhen: 's' }, ...over })
+  const mkBoard = (u: Unit, extra: Partial<Board> = {}): Board => dtask([u], { findings: [fnd('f1')], ...extra })
+  const settledOf = (b: Board, now = T0 + 1) => settleFindings(b, now)
+  // nothing started: nothing flips
+  expect(settledOf(mkBoard(inv('I', { budget: { minutes: 1 } }))).settled).toEqual([])
+  // attempts alone never settle; an accepted unit never settles
+  const att = runs(mkBoard(inv('I', { budget: { attempts: 1 } })), 't1:I', 1)
+  expect(settledOf(att).settled).toEqual([])
+  const acc = runs(mkBoard(inv('I', { budget: { attempts: 1, minutes: 1 }, verdict: 'accepted' })), 't1:I', 1)
+  expect(settledOf(acc, T0 + 600000).settled).toEqual([])
+  // rejected settles and records settledBy
+  const rej = boardWith(mkBoard(inv('I', { verdict: 'rejected' })), { ...mk('a', 'done', T0, 'I') })
+  const r = settleFindings(rej, T0)
+  expect(r.settled).toEqual([{ taskId: 't1', findingId: 'f1', unitId: 'I' }])
+  expect(r.board.findings?.[0]?.state).toBe('unresolved')
+  expect(r.board.findings?.[0]?.settledBy).toEqual(['I'])
+  expect(rej.findings?.[0]?.state).toBe('open') // pure
+  // declared failed settles
+  expect(settledOf(mkBoard(inv('I', { declared: 'failed' }))).settled.length).toBe(1)
+  // live agent (or nested child) of the unit: not yet
+  const slow = runs(mkBoard(inv('I', { budget: { minutes: 2 } })), 't1:I', 1, T0)
+  expect(settledOf(slow, T0 + 120000).settled.length).toBe(1)
+  expect(settledOf(slow, T0 + 119999).settled).toEqual([])
+  expect(settledOf(boardWith(slow, live('a', 'I')), T0 + 120000).settled).toEqual([])
+  expect(settledOf(boardWith(slow, { ...mk('k', 'running'), nestedUnder: 't1:I' }), T0 + 120000).settled).toEqual([])
+  // tokens
+  const tok = boardWith(mkBoard(inv('I', { budget: { tokens: 500 } })), { ...mk('a', 'done', T0, 'I'), tokens: toks(300, 200) })
+  expect(settleFindings(tok, T0).settled.length).toBe(1)
+  expect(settleFindings(boardWith(mkBoard(inv('I', { budget: { tokens: 501 } })), { ...mk('a', 'done', T0, 'I'), tokens: toks(300, 200) }), T0).settled).toEqual([])
+  // resolved findings stay; a parked task is settled too
+  expect(settleFindings(dtask([inv('I', { verdict: 'rejected' })], { findings: [fnd('f1', { state: 'resolved' })] }), T0).settled).toEqual([])
+  const parked: Board = { ...emptyBoard(T0), parked: [slot('t2', { units: [inv('I', { verdict: 'rejected' })], findings: [fnd('f1')] })] }
+  const pr = settleFindings(parked, T0)
+  expect(pr.settled).toEqual([{ taskId: 't2', findingId: 'f1', unitId: 'I' }])
+  expect(pr.board.parked?.[0]?.findings?.[0]?.settledBy).toEqual(['I'])
+})
+
+test('A5: a reopened finding keeps settledBy, is not re-settled by the old investigator, and a new one can spawn and settle', () => {
+  const inv = (id: string, over: Partial<Unit> = {}): Unit => sx(id, { investigate: { finding: 'f1', question: 'q', value: 'v', stopWhen: 's' }, ...over })
+  const b0 = dtask([inv('I1', { verdict: 'rejected' }), inv('I2')], { findings: [fnd('f1')] })
+  const settled = settleFindings(b0, T0).board
+  expect(settled.findings?.[0]?.settledBy).toEqual(['I1'])
+  expect(spawnCheck(settled, sreq('I2'))).toContain('finding "f1" is unresolved')
+  const reopened = applyBoardUpdate(settled, { findings: [{ id: 'f1', state: 'open' }] }, T0 + 1)
+  expect(reopened.findings?.[0]).toMatchObject({ state: 'open', settledBy: ['I1'] })
+  // the old investigator does not re-settle it
+  const again = settleFindings(reopened, T0 + 2)
+  expect(again.settled).toEqual([])
+  expect(again.board.findings?.[0]?.state).toBe('open')
+  // a new investigator may spawn (G-INV3 passes; one past failure is not two) and settles when rejected
+  expect(spawnCheck(reopened, sreq('I2'))).toBeNull()
+  const rejected = { ...reopened, units: reopened.units.map(u => (u.id === 'I2' ? { ...u, verdict: 'rejected' as const } : u)) }
+  const fin = settleFindings(rejected, T0 + 3)
+  expect(fin.settled).toEqual([{ taskId: 't1', findingId: 'f1', unitId: 'I2' }])
+  expect(fin.board.findings?.[0]?.settledBy).toEqual(['I1', 'I2'])
+  // G-INV4 counts both settled units: a third investigator is refused
+  const third = { ...fin.board, units: [...fin.board.units, inv('I3')] }
+  const reopen3 = applyBoardUpdate(third, { findings: [{ id: 'f1', state: 'open' }] }, T0 + 4)
+  expect(spawnCheck(reopen3, sreq('I3'))).toContain('has had 2 unsuccessful investigations (units I1, I2)')
+})
+
+test('A10: a nested spawn a declared tier unit covers keeps its 0.17.3 path; an uncovered one gets N1', () => {
+  const b = gateBoard()
+  // covered, no parent and no delegate: allowed, as in 0.17.3, with the 0.17.3 later checks
+  expect(spawnCheck(b, req({ name: 'H', nested: true }))).toBeNull()
+  expect(spawnCheck(b, sonnetReq({ name: 'R', nested: true }))).toBe(denyRejected('R', 'implement'))
+  expect(spawnCheck(b, req({ name: 'H', nested: true, model: 'opus' }))).toBe(denyModelOverride('haiku', 'haiku', 'opus'))
+  // the new brief rules are not applied to a covered nested spawn
+  expect(spawnCheck(b, req({ name: 'H', nested: true, briefMissing: ['TASK'] }))).toBeNull()
+  // uncovered (no unit, or a unit with no audit): N1
+  expect(spawnCheck(b, req({ name: 'n', nested: true }))).toBe(N1_TEXT('this agent (it carries no unit)'))
+  expect(spawnCheck(b, req({ name: 'NA', nested: true }))).toBe(N1_TEXT('this agent (it carries no unit)'))
+})
+
+test('selectors: readyUnits, unitBudgetState, unitKey', () => {
+  const units = [sw('A'), sw('B', { dependsOn: ['A'] }), sw('C'), sw('D', { resource: ['port'] }), sw('E', { resource: ['port'] }), sw('F', { verdict: 'accepted' }), unit('N'), sw('G')]
+  const b = boardWith(dtask(units, { findings: [fnd('f1', { class: 'blocking', blocks: ['G'] })] }), live('r', 'D'), { ...mk('old', 'done', T0, 'C') })
+  // A ready; B blocked; C already carried; D carried; E held by D's resource; F has a verdict; N has no tier; G held by a finding
+  expect(readyUnits(b)).toEqual(['A'])
+  expect(readyUnits(b, 't1')).toEqual(['A'])
+  expect(readyUnits(b, 'unknown')).toEqual([])
+  expect(unitKey('t1', 'A')).toBe('t1:A')
+  expect(unitKey(null, 'A')).toBe(':A')
+  const bud = runs(dtask([sw('S', { budget: { minutes: 3, tokens: 1000 } })]), 't1:S', 1, T0)
+  expect(unitBudgetState(bud, 't1:S', T0 + 1000)).toEqual({ over: null, unitId: 'S', limit: 0 })
+  expect(unitBudgetState(bud, 't1:S', T0 + 180000)).toEqual({ over: 'minutes', unitId: 'S', limit: 3 })
+  const spent = boardWith(bud, { ...mk('a', 'running', null, 'S'), tokens: toks(900, 100) })
+  expect(unitBudgetState(spent, 't1:S', T0 + 1)).toEqual({ over: 'tokens', unitId: 'S', limit: 1000 })
+  expect(unitBudgetState(spent, 't1:nope', T0).over).toBeNull()
 })

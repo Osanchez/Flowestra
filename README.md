@@ -29,6 +29,7 @@ Results from the 0.17.0 benchmark (Opus 5.5 lead, 3 runs per cell, medians again
 - **A live Agent Board.** Every worker shows its model, current tool and real token counts. The Tokens tab splits the lead from the workers.
 - **An approval gate.** In the `full` workflow nothing is built before you approve a written design, and approved designs are kept in `.flowestra/decisions.md`.
 - **A work journal.** Every brief, result and verdict is written to disk as plain files, with small indexes.
+- **Execution discipline.** Findings are triaged instead of chased, units can carry budgets, delegation briefs have required sections, nested workers are off unless a unit allows them, failing MCP calls are classified and not retried blindly, and reports stay concise.
 - **Model switches in /config.** Turn a tier's model off and its work cascades to the next model that is on.
 
 ## Install
@@ -74,6 +75,8 @@ Open `/config`. A change applies from the next session.
 | When a worker can't be verified | `start anyway`, `block` | `start anyway` |
 | Mask secrets in the journal | on, off | on |
 | Journal content | `full`, `capped`, `index` | `full` |
+| Communication | `concise`, `normal`, `verbose` | `concise` |
+| Nested worker depth | `1`, `2`, `3` | `1` |
 
 Details are in [Setting it up in your repository](docs/GUIDE.md#setting-it-up-in-your-repository).
 
@@ -81,7 +84,7 @@ Details are in [Setting it up in your repository](docs/GUIDE.md#setting-it-up-in
 
 - **Overhead on short tasks.** About 9k tokens of instructions on every lead request (mostly cached) and a cold start per worker; on a short task that about cancels the saving.
 - **Unattended runs can stop for you.** `full` waits for your approval of the design, and a writing unit that fails its one Sonnet retry stops and asks.
-- **Enforcement has edges.** The gate checks agent starts; the lead's own edits follow "Sonnet writes" by instruction only, and workflow agents and skills that run their own agent are marked, not refused.
+- **Enforcement has edges.** The gate checks agent starts, and a tool-call guard holds repeated polling, unchanged reruns and repeated MCP failures; the guard sees the calls Claude Code reports to mods and cannot stop a running worker, only refuse its next call. The lead's own edits follow "Sonnet writes" by instruction only, and workflow agents and skills that run their own agent are marked, not refused.
 
 Measured on tasks of 2–10 minutes; see the [benchmark](docs/BENCHMARK.md) for every caveat. Requires a Claude Code build that supports mods (tested on 2.1.325).
 

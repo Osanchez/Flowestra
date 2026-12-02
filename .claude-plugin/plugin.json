@@ -1,6 +1,6 @@
 {
   "name": "flowestra",
-  "version": "0.17.3",
+  "version": "0.18.0",
   "description": "Orchestrate Claude Code work across model tiers: a live Agent Board of your Opus, Sonnet and Haiku workers, a routing policy with a gate that enforces it, tasks across repositories, and a work journal on disk of every delegation.",
   "types": "./types/index.d.ts",
   "author": {
@@ -55,6 +55,20 @@
       "description": "full: every brief and result is stored whole. capped: each brief, message and result keeps its first 4,000 and last 2,000 characters. index: no brief or result is stored, only each entry's header and its index line; a unit whose context names a journal entry then receives that header only.",
       "default": "full",
       "options": ["full", "capped", "index"]
+    },
+    "communication": {
+      "type": "string",
+      "title": "Communication",
+      "description": "concise (default): the orchestrator and workers report results, not narration: no restated assignments or reports, no narrated tool use, empty report sections left out, and the orchestrator messages you at milestones, blockers, decisions and completion. normal: short progress notes allowed. verbose: progress and reasoning explained as work goes. Critical errors, safety information and unresolved correctness concerns are never shortened in any mode.",
+      "default": "concise",
+      "options": ["concise", "normal", "verbose"]
+    },
+    "nestedDepth": {
+      "type": "string",
+      "title": "Nested worker depth",
+      "description": "Nested delegation is off unless a unit's delegate field allows it. This is the deepest any unit may allow: 1 (default) lets a worker start workers that do not start more; 2 or 3 allows that many levels below the orchestrator's worker.",
+      "default": "1",
+      "options": ["1", "2", "3"]
     }
   }
 }

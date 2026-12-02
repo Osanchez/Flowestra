@@ -1,7 +1,8 @@
 import { atom } from 'claude-code'
 import type { ModelUsage } from 'claude-code'
 
-import type { AgentBox, Board, BoxStatus, Live, Phase, Routed, Row, TaskKind, TaskSlot, Tier, Tokens, Unit, UngatedMark, WorkerModels } from '../types'
+import type { AgentBox, Board, BoxStatus, Finding, Live, Phase, Routed, Row, TaskKind, TaskSlot, Tier, Tokens, Unit, UngatedMark, WorkerModels } from '../types'
+import type { FindingPatch, MarkValue } from './board'
 import { ALL_ON, offList, tierTitle } from './models'
 import { KINDS_BY_TIER, WRITE_KINDS } from './policy'
 
@@ -217,6 +218,8 @@ function activeSlot(board: Board): TaskSlot | null {
     units: board.units,
     status: 'open',
     activeAt: board.activeAt,
+    ...(board.findings !== undefined ? { findings: board.findings } : {}),
+    ...(board.objective !== undefined ? { objective: board.objective } : {}),
   }
 }
 
@@ -231,6 +234,8 @@ function loadActive(board: Board, slot: TaskSlot | null, now: number): Board {
     wave: slot?.wave ?? null,
     units: slot ? slot.units : [],
     activeAt: now,
+    findings: slot?.findings,
+    objective: slot?.objective,
   }
 }
 
@@ -362,6 +367,10 @@ export type SpawnInfo = {
   resumed?: boolean // true when the spawn resumes an existing agent
   models?: WorkerModels // the worker models the settings give at spawn; absent = all on
   ungated?: UngatedMark | null // set when the gate did not hold the spawn to a unit: no link to a unit, no routing
+  nestedUnder?: string | null // 0.18.0: the root unit key (`${taskId ?? ''}:${unitId}`) of a nested child
+  level?: number // the nested child's level (its parent's + 1)
+  childTier?: Tier | null // the nested child's tier (its worker type's)
+  briefHash?: string | null
 }
 
 /**
@@ -382,17 +391,22 @@ export function applySpawn(board: Board, info: SpawnInfo, now: number): Board {
   const type = info.subagentType || DEFAULT_TYPE
   const prev = board.agents[info.agentId]
   const kept = info.resumed === true ? prev : undefined
+  const freshNested = given(info.nestedUnder)
+  const isNested = freshNested || (info.resumed === true && given(prev?.nestedUnder))
   const taskId = kept ? (kept.taskId ?? null) : board.taskId
   const linkable = taskId === null || taskId === board.taskId
-  const linked = info.ungated || !linkable
+  const ungated = freshNested ? null : (info.ungated ?? null)
+  const linked = ungated || isNested || !linkable
     ? null
     : info.name && unitIds(board).has(info.name)
       ? info.name
       : !info.name
         ? (unitByLabel(board, info.description)?.id ?? null)
         : null
-  const unitId = info.ungated ? null : (linked ?? prev?.unitId ?? null)
-  const routed = info.ungated
+  const unitId = ungated || isNested ? null : (linked ?? prev?.unitId ?? null)
+  const routed = freshNested
+    ? nestedRouted(unitByKey(board, info.nestedUnder!), info.childTier ?? null, info.models)
+    : ungated
     ? null
     : kept
     ? (kept.routed ?? null)
@@ -404,7 +418,7 @@ export function applySpawn(board: Board, info: SpawnInfo, now: number): Board {
     unitId,
     taskId,
     routed,
-    ungated: info.ungated ?? null,
+    ungated,
     name: info.name ?? prev?.name ?? null,
     parentId: info.parentAgentId ?? prev?.parentId ?? null,
     status: 'starting',
@@ -415,15 +429,47 @@ export function applySpawn(board: Board, info: SpawnInfo, now: number): Board {
     briefChars: kept ? (kept.briefChars ?? 0) + (info.promptChars ?? 0) : (info.promptChars ?? null),
     flow: { dir: 'out', at: now },
     tokensPartial: info.resumed ? (prev?.tokensPartial ?? false) : false,
+    briefHash: info.briefHash ?? prev?.briefHash ?? null,
   }
-  const put1 = put(board, prev ? { ...prev, ...fields } : newBox(info.agentId, now, fields))
+  if (freshNested) {
+    fields.nestedUnder = info.nestedUnder
+    if (info.level !== undefined) fields.level = info.level
+  }
+  let put1 = put(board, prev ? { ...prev, ...fields } : newBox(info.agentId, now, fields))
+  // 0.18.0: a fresh spawn or a resume of a unit's worker is one attempt at that unit.
+  const runUnit = kept
+    ? (ungated || kept.unitId === null ? null : { key: unitKey(kept.taskId ?? board.taskId, kept.unitId) })
+    : linked !== null && !ungated && !isNested && board.units.find(u => u.id === linked)?.tier
+      ? { key: unitKey(board.taskId, linked) }
+      : null
+  if (runUnit) {
+    const run = put1.unitRuns?.[runUnit.key]
+    put1 = { ...put1, unitRuns: { ...(put1.unitRuns ?? {}), [runUnit.key]: { firstAt: run?.firstAt ?? now, attempts: (run?.attempts ?? 0) + 1, raises: run?.raises ?? 0 } } }
+  }
   // 0.17.0: a started unit raises the wave and moves the phase to executing when it writes. Never backwards.
-  const unit = !info.resumed && !info.ungated && linked !== null ? board.units.find(u => u.id === linked) : undefined
+  const unit = !info.resumed && !ungated && !isNested && linked !== null ? board.units.find(u => u.id === linked) : undefined
   if (!unit || !unit.tier) return put1
   const phase = unit.kind !== null && unit.kind !== undefined && WRITE_KINDS.includes(unit.kind) && (put1.phase === null || EARLY_PHASES.includes(put1.phase))
     ? 'executing'
     : put1.phase
-  return { ...put1, wave: Math.max(put1.wave ?? 0, unit.wave), phase }
+  return withObjective(board, { ...put1, wave: Math.max(put1.wave ?? 0, unit.wave), phase })
+}
+
+/** The first time the phase reaches executing, the task line becomes the objective (never cleared). */
+function withObjective(before: Board, after: Board): Board {
+  if (before.phase === 'executing' || after.phase !== 'executing') return after
+  if (after.objective !== undefined && after.objective !== null) return after
+  if (after.task === null) return after
+  return { ...after, objective: after.task }
+}
+
+/** What a nested child records as its routing: its tier, the root unit's kind when the tier takes it, and an audit line naming the root. */
+function nestedRouted(root: Unit | null, childTier: Tier | null, models: WorkerModels | undefined): Routed | null {
+  if (root === null || childTier === null) return null
+  const kinds = KINDS_BY_TIER[childTier]
+  const rootKind = root.kind
+  const kind = rootKind !== null && rootKind !== undefined && kinds.includes(rootKind) ? rootKind : kinds[0]!
+  return { tier: childTier, kind, audit: `nested under unit ${root.id}: ${root.audit ?? ''}`.slice(0, 500), ranOn: (models ?? ALL_ON)[childTier] ?? childTier }
 }
 
 const EARLY_PHASES: readonly Phase[] = ['analysis', 'design', 'approval']
@@ -639,6 +685,8 @@ export type BoardUpdate = {
   phase?: Phase | null
   wave?: number | null
   units?: Unit[]
+  findings?: FindingPatch[]
+  mark?: Record<string, MarkValue>
 }
 
 /**
@@ -661,11 +709,18 @@ export type BoardUpdate = {
  *    unitId), if any (B3.2: a verdict can be corrected).
  * 3. `close: true`: the active task is closed (see `closeActive`): the parked
  *    task with the greatest `activeAt` becomes active, or none.
+ *
+ * 0.18.0, applied after the steps above (and before the close): `mark` sets the
+ * verdict (accepted, rejected) or the declared state (pending, done, failed) of
+ * units of the addressed task, exactly as resending them would; `findings` are
+ * upserted by id; the objective is set to the task line when the phase first
+ * reaches executing; a started unit whose budget number rose has one more raise.
  */
 export function applyBoardUpdate(board: Board, update: BoardUpdate, now: number): Board {
   let next = board
   if (given(update.taskId)) next = switchTo(next, update.taskId, now)
   else if (next.taskId === null) next = switchTo(next, nextTaskId(next), now)
+  const before = next
   next = {
     ...next,
     task: update.task !== undefined ? update.task : next.task,
@@ -675,8 +730,70 @@ export function applyBoardUpdate(board: Board, update: BoardUpdate, now: number)
     units: update.units !== undefined ? update.units.map(copyUnit) : next.units,
   }
   if (update.units !== undefined) next = applyUnits(next, update.units)
+  if (update.mark !== undefined) {
+    next = { ...next, units: markUnits(next.units, update.mark) }
+    next = applyUnits(next, next.units)
+  }
+  if (update.findings !== undefined) next = { ...next, findings: upsertFindings(next.findings ?? [], update.findings, now) }
+  next = withObjective(before, next)
+  if (update.units !== undefined) next = countRaises(next, before.units, update.units)
   if (update.close === true) next = closeActive(next, now)
   return next
+}
+
+/** `units` with each marked unit's verdict (accepted, rejected) or declared state (pending, done, failed) replaced. */
+function markUnits(units: readonly Unit[], mark: Record<string, MarkValue>): Unit[] {
+  return units.map(u => {
+    const v = mark[u.id]
+    if (v === undefined) return u
+    return v === 'accepted' || v === 'rejected' ? { ...copyUnit(u), verdict: v } : { ...copyUnit(u), declared: v }
+  })
+}
+
+/** The findings with the patches applied by id: new ones open at `now`, known ones merged (blocks cleared when the class leaves blocking); ordered by `at`. */
+function upsertFindings(findings: readonly Finding[], patches: readonly FindingPatch[], now: number): Finding[] {
+  const out = findings.map(f => ({ ...f, blocks: [...f.blocks] }))
+  for (const p of patches) {
+    const i = out.findIndex(f => f.id === p.id)
+    if (i < 0) {
+      out.push({ id: p.id, class: p.class ?? 'relevant', note: p.note ?? '', blocks: [...(p.blocks ?? [])], state: p.state ?? 'open', at: now })
+      continue
+    }
+    const f = out[i]!
+    const cls = p.class ?? f.class
+    out[i] = {
+      ...f,
+      class: cls,
+      note: p.note ?? f.note,
+      state: p.state ?? f.state,
+      blocks: cls !== 'blocking' && f.class === 'blocking' ? [] : p.blocks !== undefined ? [...p.blocks] : f.blocks,
+    }
+  }
+  return out.map((f, i) => ({ f, i })).sort((a, b) => a.f.at - b.f.at || a.i - b.i).map(x => x.f)
+}
+
+const BUDGET_KEYS = ['attempts', 'minutes', 'tokens'] as const
+
+/** The budget numbers of `after` that are above the same unit's in `before` (both given). */
+function raisedBudgets(before: Unit | undefined, after: Unit): boolean {
+  if (!before?.budget || !after.budget) return false
+  return BUDGET_KEYS.some(k => {
+    const was = before.budget![k]
+    const now = after.budget![k]
+    return was !== undefined && now !== undefined && now > was
+  })
+}
+
+/** One more raise for each started unit of the active task whose budget number rose. */
+function countRaises(board: Board, before: readonly Unit[], sent: readonly Unit[]): Board {
+  let runs = board.unitRuns
+  for (const u of sent) {
+    const key = unitKey(board.taskId, u.id)
+    const run = runs?.[key]
+    if (!run || !raisedBudgets(before.find(k => k.id === u.id), u)) continue
+    runs = { ...runs, [key]: { ...run, raises: run.raises + 1 } }
+  }
+  return runs === board.unitRuns ? board : { ...board, unitRuns: runs }
 }
 
 /** Rejects and links after the active task's units list was replaced by `units` (already on `board`). */
@@ -1034,7 +1151,7 @@ export function ungatedOf(box: AgentBox): UngatedMark | null {
 /** True for a box the gate let through without a unit (workflow, resumed, nested, exempt): never linked to a unit by name or label. */
 export function neverLinked(box: AgentBox): boolean {
   const why = ungatedOf(box)?.why
-  return why === 'workflow' || why === 'resumed' || why === 'nested' || why === 'exempt'
+  return why === 'workflow' || why === 'resumed' || why === 'nested' || why === 'exempt' || given(box.nestedUnder)
 }
 
 /** The units that depend on `unitId`, in list order. */
@@ -1135,6 +1252,14 @@ export type SpawnRequest = {
   models?: WorkerModels // the worker models the settings give; absent = all on
   specMissing?: boolean // the covering unit names a spec file that does not exist
   contextMissing?: string | null // the first of the covering unit's context items that did not resolve
+  // 0.18.0: all optional; a rule whose input is absent is skipped
+  parentAgentId?: string | null // the spawning agent of a nested call
+  briefHash?: string | null
+  briefMissing?: string[] | null // the sections the brief lacks (Flowestra workers only)
+  briefChars?: number | null // the brief's length with its context inlined
+  now?: number
+  nestedDepthMax?: number // the nestedDepth setting
+  lead?: boolean // the call named a lead type
 }
 
 // Replaced by the tier workers: refused, and hidden from the model's listing.
@@ -1309,7 +1434,7 @@ export function denyFork(): string {
  * board does not know, or knows without `routed`, passes (the caller marks it
  * ungated).
  */
-export function resumeCheck(board: Board, req: Pick<SpawnRequest, 'resumeOf' | 'models'>): string | null {
+export function resumeCheck(board: Board, req: Pick<SpawnRequest, 'resumeOf' | 'models' | 'now'>): string | null {
   const box = given(req.resumeOf) ? board.agents[req.resumeOf] : undefined
   if (!box || !box.routed) return null
   const unit = unitOf(board, box)
@@ -1324,6 +1449,10 @@ export function resumeCheck(board: Board, req: Pick<SpawnRequest, 'resumeOf' | '
   if (runsOn === null) return denyResumeUnavailable(id, tier, models)
   const ran = modelTier(box.model)
   if (ran !== null && ran !== runsOn) return denyResumeSwitched(id, tier, ran, runsOn)
+  if (unit && box.unitId !== null) {
+    const hit = budgetHit(board, unitKey(boxTask(board, box), box.unitId), unit, req.now)
+    if (hit !== null) return denyBudget(hit, unit)
+  }
   return null
 }
 
@@ -1370,8 +1499,10 @@ export function spawnCheck(board: Board, req: SpawnRequest): string | null {
   if (REFUSED_BUILTINS.includes(req.subagentType)) return req.nested ? denyBuiltinNested(req.subagentType) : denyBuiltin(req.subagentType)
   const u = coveringUnit(board, req)
   const tier = unitTier(u)
+  // A10: a nested spawn a declared tier unit covers keeps its 0.17.3 path; N1-N8 are for the uncovered ones.
+  const covered = u !== null && tier !== null && u.kind !== null && u.kind !== undefined && !!u.audit
+  if (req.nested && !covered) return nestedCheck(board, req)
   if (u === null || tier === null || u.kind === null || u.kind === undefined || !u.audit) {
-    if (req.nested) return denyNested(given(req.name) ? req.name : null)
     if (given(req.name)) return denyUndeclared(req.name)
     return denyUndeclared(null, u === null ? parkedMatch(board, req.description) : null)
   }
@@ -1395,5 +1526,334 @@ export function spawnCheck(board: Board, req: SpawnRequest): string | null {
   if (tier === 'opus' && WRITE_KINDS.includes(u.kind)) return denyOpusWriter(u.id, u.kind, models)
   if (req.specMissing) return denySpec(u.id, u.spec ?? '')
   if (given(req.contextMissing)) return denyContext(u.id, req.contextMissing)
+  return req.nested ? null : discipline(board, req, u, tier)
+}
+
+// ---- 0.18.0 execution discipline: findings, budgets, resources, nesting (pure) ----
+
+/** The key of a unit in `unitRuns` and `nestedUnder`: `${taskId ?? ''}:${unitId}`. */
+export function unitKey(taskId: string | null | undefined, unitId: string): string {
+  return `${taskId ?? ''}:${unitId}`
+}
+
+/** The unit a key names (its task may be active, parked or closed), or null. */
+function unitByKey(board: Board, key: string): Unit | null {
+  const i = key.indexOf(':')
+  if (i < 0) return null
+  const task = key.slice(0, i)
+  return unitsOfTask(board, task === '' ? null : task).find(u => u.id === key.slice(i + 1)) ?? null
+}
+
+/** The unit whose delegation a box runs under: the one it carries, or the one it is nested under; null when neither is declared. */
+export function rootOf(board: Board, box: AgentBox): { key: string; unit: Unit } | null {
+  if (box.unitId !== null) {
+    const own = unitOf(board, box)
+    if (own) return { key: unitKey(boxTask(board, box), box.unitId), unit: own }
+  }
+  if (given(box.nestedUnder)) {
+    const unit = unitByKey(board, box.nestedUnder)
+    if (unit) return { key: box.nestedUnder, unit }
+  }
   return null
+}
+
+/** Whether a box belongs to the unit key: it carries the unit, or is nested under it. */
+function inSubtree(board: Board, box: AgentBox, key: string): boolean {
+  if (box.nestedUnder === key) return true
+  return box.unitId !== null && unitKey(boxTask(board, box), box.unitId) === key
+}
+
+/** Input + cache writes + output over the unit's boxes and the boxes nested under it (cache reads left out). */
+function subtreeTokens(board: Board, key: string): number {
+  let n = 0
+  for (const b of Object.values(board.agents)) {
+    if (b.tokens && inSubtree(board, b, key)) n += b.tokens.input + b.tokens.cacheWrite + b.tokens.output
+  }
+  return n
+}
+
+function findingsOfTask(board: Board, taskId: string | null): Finding[] {
+  if (taskId === board.taskId) return board.findings ?? []
+  return slotOf(board, taskId ?? '')?.findings ?? []
+}
+
+/** The open blocking finding of task `taskId` (the active task by default) that holds `unit`: it names the unit, or a unit it depends on. */
+export function blockingFindingFor(board: Board, unit: Unit, taskId: string | null = board.taskId): Finding | null {
+  const blocking = findingsOfTask(board, taskId).filter(f => f.class === 'blocking' && f.state === 'open')
+  if (blocking.length === 0) return null
+  const units = unitsOfTask(board, taskId)
+  const reach = new Set<string>()
+  const walk = (u: Unit) => {
+    if (reach.has(u.id)) return
+    reach.add(u.id)
+    for (const d of u.dependsOn) {
+      const du = units.find(x => x.id === d)
+      if (du) walk(du)
+      else reach.add(d)
+    }
+  }
+  walk(unit)
+  return blocking.find(f => f.blocks.some(id => reach.has(id))) ?? null
+}
+
+type BudgetHit = 'attempts' | 'minutes' | 'tokens'
+
+/** The first budget of the unit that is spent (attempts, minutes, tokens), or null. `now` absent skips minutes; `attempts: false` skips attempts. */
+function budgetHit(board: Board, key: string, unit: Unit, now: number | undefined, attempts = true): BudgetHit | null {
+  const bud = unit.budget
+  if (!bud) return null
+  const run = board.unitRuns?.[key]
+  if (attempts && bud.attempts !== undefined && run && run.attempts >= bud.attempts) return 'attempts'
+  if (bud.minutes !== undefined && run && now !== undefined && now - run.firstAt >= bud.minutes * 60000) return 'minutes'
+  if (bud.tokens !== undefined && subtreeTokens(board, key) >= bud.tokens) return 'tokens'
+  return null
+}
+
+function denyBudget(hit: BudgetHit, unit: Unit): string {
+  const tail = 'Record its result as it stands (its finding unresolved, if it has one) and continue independent work.'
+  if (hit === 'attempts') return `Spawn refused: unit "${unit.id}" has used its ${unit.budget!.attempts} attempt(s). ${tail}`
+  if (hit === 'minutes') return `Spawn refused: unit "${unit.id}" is past its ${unit.budget!.minutes}-minute budget. ${tail}`
+  return `Spawn refused: unit "${unit.id}" has used its ${unit.budget!.tokens}-token budget. ${tail}`
+}
+
+/** Whether the unit named by `key` is over its minutes or its tokens at `now`, with the limit it passed. */
+export function unitBudgetState(board: Board, key: string, now: number): { over: 'minutes' | 'tokens' | null; unitId: string; limit: number } {
+  const unitId = key.slice(key.indexOf(':') + 1)
+  const unit = unitByKey(board, key)
+  const hit = unit ? budgetHit(board, key, unit, now, false) : null
+  if (!unit || hit === null) return { over: null, unitId, limit: 0 }
+  return { over: hit as 'minutes' | 'tokens', unitId, limit: unit.budget![hit as 'minutes' | 'tokens']! }
+}
+
+/** The first live agent of an open task that runs a unit (or is nested under one) sharing a resource name with `unit`. */
+function resourceHolder(board: Board, unit: Unit): { other: string; resource: string } | null {
+  const wanted = unit.resource ?? []
+  if (wanted.length === 0) return null
+  for (const id of orderedIds(board)) {
+    const b = board.agents[id]
+    if (!b || b.id === MAIN_ID || !isLive(b)) continue
+    const t = boxTask(board, b)
+    if (t !== board.taskId && !parkedOf(board).some(s => s.taskId === t)) continue
+    const root = rootOf(board, b)
+    const shared = root?.unit.resource?.find(r => wanted.includes(r))
+    if (root && shared !== undefined) return { other: root.unit.id, resource: wanted.find(r => r === shared)! }
+  }
+  return null
+}
+
+/** The units of task `taskId` (the active one by default) a tier worker may start now: a tier, no verdict, ready, never carried by any agent, and held by no blocking finding or resource. */
+export function readyUnits(board: Board, taskId: string | null = board.taskId): string[] {
+  const out: string[] = []
+  for (const u of unitsOfTask(board, taskId)) {
+    if (unitTier(u) === null || (u.verdict !== null && u.verdict !== undefined)) continue
+    if (unitState(board, u, taskId) !== 'ready') continue
+    if (Object.values(board.agents).some(b => carries(board, b, taskId, u.id))) continue
+    if (blockingFindingFor(board, u, taskId) !== null || resourceHolder(board, u) !== null) continue
+    out.push(u.id)
+  }
+  return out
+}
+
+function listOf(names: readonly string[]): string {
+  return names.length <= 1 ? (names[0] ?? '') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`
+}
+
+/** G-DUP, G-SEC, G-LEN: the brief rules of a Flowestra worker or lead spawn (main loop and nested). */
+function briefRules(board: Board, req: SpawnRequest): string | null {
+  if (req.workerTier === null || req.workerTier === undefined) return null
+  if (given(req.briefHash)) {
+    const dup = orderedIds(board).map(id => board.agents[id]).find(b => b && isLive(b) && b.briefHash === req.briefHash)
+    if (dup) {
+      const other = rootOf(board, dup)?.unit.id ?? dup.unitId ?? dup.label
+      return `Spawn refused: this brief is identical to the one agent ${dup.id} (unit "${other}") is running now. Wait for its result or message it; a different task needs a different brief.`
+    }
+  }
+  if (req.briefMissing && req.briefMissing.length > 0) {
+    return `Spawn refused (policy §5): the brief has no ${listOf(req.briefMissing)} section. Every brief states TASK, SCOPE, ACCEPTANCE (or TARGETS or DELIVERABLE), CHECK and STOP WHEN, each on a line of its own; workers see only the brief.`
+  }
+  if (typeof req.briefChars === 'number' && req.briefChars > BRIEF_CHARS_MAX) {
+    return `Spawn refused: the brief is ${req.briefChars} characters with its context inlined; at most 60,000. Name sections (path#heading) or journal entries instead of whole files.`
+  }
+  return null
+}
+
+const BRIEF_CHARS_MAX = 60000
+
+/** The new main-loop rules, after every older one: N0, G-FND, G-INV1-4, G-BUD1-3, G-RES, G-CHK, then the brief rules. */
+function discipline(board: Board, req: SpawnRequest, u: Unit, tier: Tier): string | null {
+  const task = board.taskId ?? ''
+  if (req.lead && !u.delegate) {
+    return `Spawn refused: flowestra:${tier}-lead is only for a unit whose delegate field allows nested workers. Spawn flowestra:${tier}-worker; Flowestra starts the lead type itself when delegate is set.`
+  }
+  const held = blockingFindingFor(board, u)
+  if (held) {
+    return `Spawn refused: unit "${u.id}" is held by blocking finding "${held.id}" (${held.note}). Independent units may start; send the finding with state resolved once it is settled.`
+  }
+  if (u.investigate) {
+    const f = board.findings?.find(x => x.id === u.investigate!.finding)
+    if (!f) return `Spawn refused: unit "${u.id}" investigates finding "${u.investigate.finding}", which task "${task}" has not recorded. Record it with AgentBoard findings first.`
+    if (f.class === 'deferred') return `Spawn refused: finding "${f.id}" is deferred: it is recorded, not worked on, in this task. Change its class first if it now matters, or carry on.`
+    if (f.state !== 'open') return `Spawn refused: finding "${f.id}" is ${f.state}. Send it with state open first if it must be investigated again.`
+    // A5: units that settled it before (settledBy) plus other investigators rejected or failed
+    const failed = new Set((f.settledBy ?? []).filter(id => id !== u.id))
+    for (const x of board.units) {
+      if (x.id === u.id || x.investigate?.finding !== f.id) continue
+      if (x.verdict === 'rejected' || x.declared === 'failed' || unitState(board, x) === 'failed') failed.add(x.id)
+    }
+    if (failed.size >= 2) {
+      return `Spawn refused: finding "${f.id}" has had ${failed.size} unsuccessful investigations (units ${[...failed].sort().join(', ')}). It stays unresolved: continue independent work, or ask the user.`
+    }
+  }
+  const hit = budgetHit(board, unitKey(board.taskId, u.id), u, req.now)
+  if (hit !== null) return denyBudget(hit, u)
+  const res = resourceHolder(board, u)
+  if (res) {
+    return `Spawn refused: unit "${u.id}" needs resource "${res.resource}", which unit "${res.other}" holds while it runs. Start independent units now and spawn this one when "${res.other}" finishes.`
+  }
+  if (u.check === 'integration' || u.check === 'full') {
+    const writing = board.units.filter(x => x.id !== u.id && unitTier(x) !== null && isWriting(x.kind) && unitState(board, x) === 'running')
+    if (writing.length > 0) {
+      return `Spawn refused: unit "${u.id}" is a ${u.check} check and unit(s) ${writing.map(x => x.id).join(', ')} are still writing. Nothing is tested against partial work: start independent units now and spawn the check when they finish.`
+    }
+  }
+  return briefRules(board, req)
+}
+
+const TIER_RANK: Record<Tier, number> = { opus: 3, sonnet: 2, haiku: 1 }
+
+/** The nested path (N1-N8): an agent starts another only under a unit whose delegate field allows it. */
+function nestedCheck(board: Board, req: SpawnRequest): string | null {
+  const parent = given(req.parentAgentId) ? board.agents[req.parentAgentId] : undefined
+  const root = parent ? rootOf(board, parent) : null
+  const rootTier = unitTier(root?.unit)
+  if (!parent || !root || !root.unit.delegate || rootTier === null) {
+    const who = root ? `unit "${root.unit.id}"` : 'this agent (it carries no unit)'
+    return `Spawn refused: nested delegation is off for ${who}: an agent may start other agents only when its unit's delegate field allows it. Do the work yourself, and say in your answer what further work needs a worker.`
+  }
+  const rootId = root.unit.id
+  const delegate = root.unit.delegate
+  const wrongWorker = `Spawn refused: a nested worker must be a Flowestra tier worker (flowestra:haiku-worker, flowestra:sonnet-worker or flowestra:opus-worker) at or below unit "${rootId}"'s tier (${rootTier}).`
+  const child = req.workerTier
+  if (child === null || child === undefined) return wrongWorker
+  if (TIER_RANK[child] > TIER_RANK[rootTier] || (isWriting(root.unit.kind) && child === 'opus')) return wrongWorker
+  const models = req.models ?? ALL_ON
+  const runsOn = models[child]
+  if (runsOn === null) return denyUnavailableWorker(child, models)
+  if (given(req.model) && modelTier(req.model) !== runsOn) return denyModelOverride(child, runsOn, req.model)
+  const depth = Math.min(delegate.depth ?? 1, req.nestedDepthMax ?? 1)
+  if ((parent.level ?? 1) + 1 > 1 + depth) {
+    return `Spawn refused: unit "${rootId}" allows nested workers ${depth} level(s) below its worker, and this agent is at that depth. Do the work yourself.`
+  }
+  if (Object.values(board.agents).filter(b => b.nestedUnder === root.key).length >= delegate.workers) {
+    return `Spawn refused: unit "${rootId}" may start at most ${delegate.workers} nested worker(s) and has started them. Do the rest yourself.`
+  }
+  const hit = budgetHit(board, root.key, root.unit, req.now, false)
+  if (hit !== null) return denyBudget(hit, root.unit)
+  return briefRules(board, req)
+}
+
+// ---- update-time rules (U1-U8) and finding settlement (pure) ----
+
+/**
+ * The refusal for an AgentBoard update that would leave the board inconsistent,
+ * or null. Evaluated against the task the update addresses (its `taskId`, else
+ * the active task; a task not on the board yet has only the update's own units).
+ * First match wins, U1 to U8.
+ */
+export function updateRefusal(board: Board, update: BoardUpdate): string | null {
+  const mark = update.mark
+  const patches = update.findings
+  if (mark === undefined && patches === undefined && update.units === undefined) return null
+  const taskId = given(update.taskId) ? update.taskId : (board.taskId ?? nextTaskId(board))
+  const slot = slotOf(board, taskId)
+  const unitsBefore = slot?.units ?? []
+  const unitsAfter = update.units ?? unitsBefore
+  const findingsBefore = slot?.findings ?? []
+  const findingsAfter = patches !== undefined ? upsertFindings(findingsBefore, patches, 0) : findingsBefore
+  const find = (id: string) => unitsAfter.find(u => u.id === id)
+  const entries = mark ? Object.entries(mark) : []
+  for (const [id] of entries) {
+    if (!find(id)) return `field "mark": unit "${id}" is not a unit of task "${taskId}"`
+  }
+  for (const [id, v] of entries) {
+    const hasTier = unitTier(find(id)) !== null
+    if ((v === 'accepted' || v === 'rejected') && !hasTier) return `field "mark": unit "${id}" has no tier; mark it pending, done or failed`
+    if ((v === 'pending' || v === 'done' || v === 'failed') && hasTier) return `field "mark": unit "${id}" has a tier; mark it accepted or rejected`
+  }
+  for (const p of patches ?? []) {
+    if (!findingsBefore.some(f => f.id === p.id) && (p.class === undefined || p.note === undefined)) return `finding "${p.id}": a new finding needs class and note`
+  }
+  for (const p of patches ?? []) {
+    for (const b of p.blocks ?? []) {
+      if (!find(b)) return `finding "${p.id}": field "blocks" names "${b}", which is not a unit of task "${taskId}"`
+    }
+  }
+  if (findingsAfter.length > FINDINGS_PER_TASK_MAX) {
+    return `field "findings": task "${taskId}" would hold ${findingsAfter.length} findings; at most ${FINDINGS_PER_TASK_MAX} are kept per task`
+  }
+  for (const u of update.units ?? []) {
+    if (u.investigate && !findingsAfter.some(f => f.id === u.investigate!.finding)) {
+      return `unit "${u.id}": investigate.finding "${u.investigate.finding}" is not a finding of task "${taskId}"; record it in findings first`
+    }
+  }
+  const marked = mark ? markUnits(unitsAfter, mark) : unitsAfter
+  for (const u of marked) {
+    const was = unitsBefore.find(k => k.id === u.id)?.verdict ?? null
+    if (u.verdict === null || u.verdict === undefined || u.verdict === was || !u.check) continue
+    // the state before the new verdict: a rejected tier unit reads as failed whatever its worker did
+    const state = unitState(board, { ...u, verdict: was }, taskId)
+    if (state !== 'done' && state !== 'failed') return `unit "${u.id}" is a check whose result is not in yet (its worker is ${state}); send its verdict once the result is in`
+  }
+  for (const u of update.units ?? []) {
+    const run = board.unitRuns?.[unitKey(taskId, u.id)]
+    if (run && run.raises >= 1 && raisedBudgets(unitsBefore.find(k => k.id === u.id), u)) {
+      return `unit "${u.id}": its budget was already raised once after it started; record what it found (its finding unresolved, if it has one) or ask the user to extend it`
+    }
+  }
+  return null
+}
+
+const FINDINGS_PER_TASK_MAX = 50
+
+/**
+ * Open findings that a started investigating unit could not settle become
+ * unresolved: no agent of the unit is live, and its attempts are used, its
+ * minutes are up, its tokens are spent, or it was rejected. Active and parked tasks.
+ */
+export function settleFindings(
+  board: Board,
+  now: number,
+): { board: Board; settled: Array<{ taskId: string; findingId: string; unitId: string }> } {
+  const settled: Array<{ taskId: string; findingId: string; unitId: string }> = []
+  const settleIn = (taskId: string, units: readonly Unit[], findings: Finding[] | undefined): Finding[] | undefined => {
+    if (!findings || !findings.some(f => f.state === 'open')) return findings
+    let changed = false
+    const next = findings.map(f => {
+      if (f.state !== 'open') return f
+      for (const u of units) {
+        if (u.investigate?.finding !== f.id || f.settledBy?.includes(u.id) || u.verdict === 'accepted') continue
+        const key = unitKey(taskId, u.id)
+        if (Object.values(board.agents).some(b => isLive(b) && inSubtree(board, b, key))) continue
+        // A5: rejected or declared failed, or past its minutes or tokens; never attempts alone
+        if (u.verdict === 'rejected' || u.declared === 'failed' || budgetHit(board, key, u, now, false) !== null) {
+          settled.push({ taskId, findingId: f.id, unitId: u.id })
+          changed = true
+          return { ...f, state: 'unresolved' as const, settledBy: [...(f.settledBy ?? []), u.id] }
+        }
+      }
+      return f
+    })
+    return changed ? next : findings
+  }
+  let next = board
+  if (board.taskId !== null) {
+    const findings = settleIn(board.taskId, board.units, board.findings)
+    if (findings !== board.findings) next = { ...next, findings }
+  }
+  const parked = parkedOf(board).map(s => {
+    const findings = settleIn(s.taskId, s.units, s.findings)
+    return findings === s.findings ? s : { ...s, findings }
+  })
+  if (parked.some((s, i) => s !== parkedOf(board)[i])) next = { ...next, parked }
+  return { board: next, settled }
 }
