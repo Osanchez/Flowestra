@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import type { AgentBox, Board, Finding, Routed, TaskKind, TaskSlot, Tier, TierReject, Tokens, Unit, WorkerModels } from '../types'
+import type { AgentBox, Board, Delivery, Finding, Routed, TaskKind, TaskSlot, Tier, TierReject, Tokens, Unit, WorkerModels } from '../types'
 import {
   BARRED_TIERS,
   BOARD_SHAPE,
@@ -20,6 +20,10 @@ import {
   applyStep,
   applyToolCall,
   applyTurnStart,
+  bumpDelivery,
+  deliveryReport,
+  newDelivery,
+  settleDelivery,
   auditIssue,
   barred,
   barredUnit,
@@ -2890,4 +2894,614 @@ test('selectors: readyUnits, unitBudgetState, unitKey', () => {
   const spent = boardWith(bud, { ...mk('a', 'running', null, 'S'), tokens: toks(900, 100) })
   expect(unitBudgetState(spent, 't1:S', T0 + 1)).toEqual({ over: 'tokens', unitId: 'S', limit: 1000 })
   expect(unitBudgetState(spent, 't1:nope', T0).over).toBeNull()
+})
+
+// ---- 0.19.0: delivery velocity (state, gate and update rules) ----
+
+const dl = (over: Partial<Delivery> = {}): Delivery => ({ ...newDelivery('experimental', T0), ...over })
+/** A delivery task: units, the delivery record (experimental unless given) and findings. */
+const dtd = (units: Unit[], d: Partial<Delivery> = {}, over: Partial<Board> = {}): Board => dtask(units, { delivery: dl(d), phase: 'executing', ...over })
+/** `ids` are finished: a done worker each, accepted when they have a tier, ended at 0 writes. */
+const fin = (b: Board, ...ids: string[]): Board => {
+  const units = b.units.map(u => (ids.includes(u.id) ? (u.tier ? { ...u, verdict: 'accepted' as const } : { ...u, declared: 'done' as const }) : u))
+  const withEnds: Board = { ...b, units, delivery: b.delivery ? { ...b.delivery, ends: { ...Object.fromEntries(ids.map(i => [i, 0])), ...(b.delivery.ends ?? {}) } } : undefined }
+  return boardWith(withEnds, ...ids.filter(i => units.find(u => u.id === i)?.tier).map(i => mk(`ag-${i}`, 'done', T0, i)))
+}
+const proofU = (id: string, proves: Array<'build' | 'critical' | 'regression' | 'release'>, check: 'targeted' | 'integration' | 'full' = 'targeted', over: Partial<Unit> = {}): Unit =>
+  sx(id, { check, proves, ...over })
+const READY = { run: 'npm start', limits: 'nothing else is checked' }
+const reportOf = (b: Board) => deliveryReport(b, 't1')
+
+test('delivery: derivation, level by level, with its missing phrases', () => {
+  const impl = sw('I')
+  const b0 = dtd([impl, proofU('B', ['build']), proofU('C', ['critical']), proofU('R', ['regression'], 'integration'), proofU('E', ['release'], 'full'), tiered('V', 'opus', { kind: 'review', check: 'targeted' })], READY)
+  expect(reportOf(b0)).toEqual({ state: 'none', required: 'safe-to-run', missing: ['implementation units I'], selfDeclared: false })
+  const b1 = fin(b0, 'I')
+  expect(reportOf(b1).state).toBe('implemented')
+  expect(reportOf(b1).missing).toEqual(['an accepted build check'])
+  const b2 = fin(b0, 'I', 'B')
+  expect(reportOf(b2).state).toBe('buildable')
+  expect(reportOf(b2).missing).toEqual(['an accepted critical check'])
+  const b3 = fin(b0, 'I', 'B', 'C')
+  expect(reportOf(b3)).toEqual({ state: 'safe-to-run', required: 'safe-to-run', missing: ['an accepted regression check (integration or full)'], selfDeclared: false })
+  const b3x = fin({ ...b0, delivery: dl({}) }, 'I', 'B', 'C')
+  expect(reportOf(b3x).missing).toEqual(['run instructions', 'limits'])
+  const std = fin({ ...b0, delivery: dl({ ...READY, mode: 'standard' }) }, 'I', 'B', 'C')
+  expect(reportOf(std)).toEqual({ state: 'safe-to-run', required: 'validated', missing: ['an accepted regression check (integration or full)'], selfDeclared: false })
+  const b4 = fin({ ...b0, delivery: dl({ ...READY, mode: 'standard' }) }, 'I', 'B', 'C', 'R')
+  expect(reportOf(b4).state).toBe('validated')
+  expect(reportOf(b4).missing).toEqual(['mode production', 'an accepted release check (full)', 'an accepted review'])
+  const prod = fin({ ...b0, delivery: dl({ ...READY, mode: 'production' }) }, 'I', 'B', 'C', 'R', 'E', 'V')
+  expect(reportOf(prod)).toEqual({ state: 'production-ready', required: 'production-ready', missing: [], selfDeclared: false })
+  // an unchecked regression with targeted scope is not enough
+  const weak = fin({ ...b0, units: b0.units.map(u => (u.id === 'R' ? { ...u, check: 'targeted' as const } : u)), delivery: dl({ ...READY, mode: 'standard' }) }, 'I', 'B', 'C', 'R')
+  expect(reportOf(weak).state).toBe('safe-to-run')
+})
+
+test('delivery: findings cap the levels (blocking, isolated, correction, relevant)', () => {
+  const base = fin(dtd([sw('I'), proofU('B', ['build']), proofU('C', ['critical']), proofU('R', ['regression'], 'full')], READY), 'I', 'B', 'C', 'R')
+  const withF = (...fs: Finding[]): Board => ({ ...base, findings: fs })
+  expect(reportOf(withF(fnd('f1', { class: 'blocking' }))).missing).toEqual(['resolving blocking finding f1'])
+  expect(reportOf(withF(fnd('f1', { class: 'blocking', state: 'unresolved' }))).state).toBe('buildable')
+  const isolated = fnd('f1', { class: 'blocking', state: 'unresolved', cause: 'pre-existing', decision: 'isolate' })
+  expect(reportOf(withF(isolated)).missing).toEqual(['limits naming f1'])
+  const named = { ...withF(isolated), delivery: dl({ ...READY, limits: 'f1 is left alone', ends: { I: 0, B: 0, C: 0, R: 0 } }) }
+  expect(reportOf(named).state).toBe('validated')
+  const introduced = fnd('f1', { class: 'blocking', state: 'unresolved', cause: 'introduced', decision: 'isolate' })
+  expect(reportOf({ ...named, findings: [introduced] }).state).toBe('buildable')
+  const corr = fnd('f2', { class: 'correction' })
+  expect(reportOf(withF(corr)).missing).toEqual(['limits naming f2'])
+  expect(reportOf({ ...named, findings: [corr], delivery: dl({ ...READY, limits: 'f2 pending', ends: { I: 0, B: 0, C: 0, R: 0 } }) }).missing).toEqual(['fixing correction f2'])
+  const prod = { ...base, delivery: dl({ ...READY, mode: 'production', ends: { I: 0, B: 0, C: 0, R: 0 } }), findings: [fnd('f3', { class: 'unverified' })] }
+  expect(reportOf(prod).state).toBe('validated')
+})
+
+test('delivery: freshness (a write after a proof ended makes it stale) and selfDeclared (a no-tier proof)', () => {
+  const b = fin(dtd([sw('I'), proofU('B', ['build']), proofU('C', ['critical'])], READY), 'I', 'B', 'C')
+  expect(reportOf(b).state).toBe('safe-to-run')
+  const stale = { ...b, delivery: { ...b.delivery!, writes: 3, ends: { I: 3, B: 0, C: 3 } } }
+  expect(reportOf(stale)).toEqual({ state: 'implemented', required: 'safe-to-run', missing: ['a fresh build check (sources changed since B)'], selfDeclared: false })
+  const critStale = { ...b, delivery: { ...b.delivery!, writes: 3, ends: { I: 3, B: 3, C: 0 } } }
+  expect(reportOf(critStale).missing).toEqual(['a fresh critical check (sources changed since C)'])
+  // no tier: declared done proves, and the state says so
+  const self = fin(dtd([sw('I'), unit('B', [], null), unit('C', [], null)].map(u => (u.id === 'I' ? u : { ...u, check: 'targeted' as const, proves: [u.id === 'B' ? ('build' as const) : ('critical' as const)] })), READY), 'I', 'B', 'C')
+  expect(reportOf(self)).toMatchObject({ state: 'safe-to-run', selfDeclared: true })
+  const tierOnly = reportOf(b)
+  expect(tierOnly.selfDeclared).toBe(false)
+})
+
+test('delivery: B1 light path, one implement unit with check and proves reaches safe-to-run; unfinished it is none', () => {
+  const one = sw('W', { check: 'targeted', proves: ['build', 'critical'] })
+  const done = fin(dtd([one], READY), 'W')
+  expect(reportOf(done)).toMatchObject({ state: 'safe-to-run', required: 'safe-to-run', selfDeclared: false })
+  const notYet = dtd([one], READY)
+  expect(reportOf(notYet)).toEqual({ state: 'none', required: 'safe-to-run', missing: ['implementation units W'], selfDeclared: false })
+})
+
+test('delivery: a proof unit with no unitRuns entry but ends equal to writes is fresh (B7); unitRuns.writesEnd is the fallback', () => {
+  const units = [sw('W', { check: 'targeted', proves: ['build', 'critical'] })]
+  const viaEnds = fin(dtd(units, { ...READY, writes: 4, ends: { W: 4 } }), 'W')
+  expect(viaEnds.unitRuns).toBeUndefined()
+  expect(reportOf(viaEnds).state).toBe('safe-to-run')
+  const noEnds = boardWith(dtd([{ ...units[0]!, verdict: 'accepted' }], { ...READY, writes: 4 }), mk('ag-W', 'done', T0, 'W'))
+  expect(reportOf(noEnds).state).toBe('implemented')
+  const viaRuns = { ...noEnds, unitRuns: { 't1:W': { firstAt: T0, attempts: 1, raises: 0, writesEnd: 4 } } }
+  expect(reportOf(viaRuns).state).toBe('safe-to-run')
+  // ends wins over the run record
+  expect(reportOf({ ...viaRuns, delivery: { ...viaRuns.delivery!, ends: { W: 1 } } }).state).toBe('implemented')
+})
+
+test('delivery: experimental reaches safe-to-run with build and critical checks only, and done is accepted', () => {
+  const b = fin(dtd([sw('I'), proofU('B', ['build']), proofU('C', ['critical'])], READY), 'I', 'B', 'C')
+  expect(reportOf(b).state).toBe('safe-to-run')
+  expect(updateRefusal(b, { phase: 'done' })).toBeNull()
+  const settled = settleDelivery(b, T0 + 5)
+  expect(settled.board.delivery?.state).toBe('safe-to-run')
+  expect(settled.board.delivery?.stateAt).toBe(T0 + 5)
+  expect(settled.changes).toEqual([{ taskId: 't1', from: 'none', to: 'safe-to-run' }])
+  // idempotent
+  expect(settleDelivery(settled.board, T0 + 9).changes).toEqual([])
+  expect(settleDelivery(settled.board, T0 + 9).board.delivery?.stateAt).toBe(T0 + 5)
+})
+
+test('delivery attach: the first time the phase reaches executing with a writing tier unit and a default mode; an update giving delivery; a loaded slot keeps none', () => {
+  const units = [sw('W'), sx('X')]
+  const planned = applyBoardUpdate(emptyBoard(T0), { taskId: 't1', task: 'Ship', units, phase: 'design' }, T0, 'standard')
+  expect(planned.delivery).toBeUndefined()
+  const exec = applyBoardUpdate(planned, { phase: 'executing' }, T0 + 1, 'standard')
+  expect(exec.delivery).toEqual({ ...newDelivery('standard', T0 + 1) })
+  // no default mode given: the 0.18.0 answer
+  expect(applyBoardUpdate(planned, { phase: 'executing' }, T0 + 1).delivery).toBeUndefined()
+  // no writing tier unit: nothing attached
+  const readOnly = applyBoardUpdate(emptyBoard(T0), { taskId: 't1', units: [sx('X')], phase: 'executing' }, T0, 'standard')
+  expect(readOnly.delivery).toBeUndefined()
+  // an update giving delivery attaches it whenever
+  const given1 = applyBoardUpdate(planned, { delivery: { run: 'go' } }, T0 + 2, 'production')
+  expect(given1.delivery?.mode).toBe('production')
+  expect(given1.delivery?.run).toBe('go')
+  // already executing when loaded, no delivery: it keeps none
+  const loaded = applyBoardUpdate(exec, { delivery: {} }, T0)
+  expect(loaded.delivery).toBeDefined()
+  const old = { ...dtask(units, { phase: 'executing' }) }
+  expect(applyBoardUpdate(old, { wave: 2 }, T0, 'standard').delivery).toBeUndefined()
+  // a spawn that moves the phase to executing attaches it too
+  const spawnB = applySpawn(planned, { agentId: 'a1', description: 'Do the work', subagentType: 'flowestra:sonnet-worker', model: SONNET, name: 'W' }, T0 + 3, 'experimental')
+  expect(spawnB.phase).toBe('executing')
+  expect(spawnB.delivery?.mode).toBe('experimental')
+  expect(applySpawn(planned, { agentId: 'a1', description: 'Do the work', subagentType: 'flowestra:sonnet-worker', model: SONNET, name: 'W' }, T0 + 3).delivery).toBeUndefined()
+})
+
+test('delivery patch: mode (modeAt), run, limits, shortfall, renew', () => {
+  const b = dtd([sw('W')], { exhausted: { expensive: T0 }, grants: { expensive: 1 } })
+  const out = applyBoardUpdate(b, { delivery: { mode: 'standard', run: 'r', limits: 'l', shortfall: 'why', renew: 'expensive' } }, T0 + 7)
+  expect(out.delivery).toMatchObject({ mode: 'standard', modeAt: T0 + 7, run: 'r', limits: 'l', shortfall: { reason: 'why', at: T0 + 7 }, grants: { expensive: 2 }, exhausted: {} })
+  const same = applyBoardUpdate(b, { delivery: { mode: 'experimental' } }, T0 + 7)
+  expect(same.delivery?.modeAt).toBe(T0)
+})
+
+test('applySpawn counters: first spawns count, resumes do not, and a limit sets exhausted', () => {
+  const units = [
+    sx('I1', { investigate: { finding: 'f1', question: 'q', value: 'v', stopWhen: 's' } }),
+    sx('X1', { check: 'integration' }),
+    sx('X2', { check: 'full', proves: ['critical'] }),
+    sx('P', { onPath: { why: 'w', alternative: 'a' } }),
+    sx('D', { dependsOn: ['P'] }),
+    sx('RM', { remedies: 'f1' }),
+  ]
+  let b = dtd(units, {}, { findings: [fnd('f1', { cause: 'introduced' })] })
+  b = sonnetSpawn(b, 'a1', 'I1')
+  expect(b.delivery?.used.investigations).toBe(1)
+  b = sonnetSpawn(b, 'a2', 'X1')
+  expect(b.delivery?.used.expensive).toBe(1)
+  b = sonnetSpawn(b, 'a3', 'X2')
+  expect(b.delivery?.used.expensive).toBe(1)
+  b = sonnetSpawn(b, 'a4', 'P')
+  expect(b.delivery?.used.blocking).toBe(1)
+  b = sonnetSpawn(b, 'a5', 'D')
+  expect(b.delivery?.used.blocking).toBe(1)
+  b = sonnetSpawn(b, 'a6', 'RM')
+  expect(b.delivery?.used.remediation).toBe(1)
+  expect(b.findings?.[0]?.remedied).toBe(1)
+  // a resume is not counted
+  const again = applySpawn(b, { agentId: 'a1', subagentType: 'flowestra:sonnet-worker', model: SONNET, resumed: true }, T0 + 9)
+  expect(again.delivery?.used).toEqual(b.delivery?.used)
+  // experimental: 2 investigations; the second spawn of a different unit reaches it
+  const two = dtd([sx('I1', { investigate: { finding: 'f1', question: 'q', value: 'v', stopWhen: 's' } }), sx('I2', { investigate: { finding: 'f1', question: 'q', value: 'v', stopWhen: 's' } })], {}, { findings: [fnd('f1')] })
+  const s1 = sonnetSpawn(two, 'a1', 'I1', T0 + 1)
+  expect(s1.delivery?.exhausted).toEqual({})
+  const s2 = sonnetSpawn(s1, 'a2', 'I2', T0 + 2)
+  expect(s2.delivery?.exhausted).toEqual({ investigations: T0 + 2 })
+  // tight scale: the limit is halved (rounded up)
+  const tight = applySpawn(two, { agentId: 'a1', description: 'Do the work', subagentType: 'flowestra:sonnet-worker', model: SONNET, name: 'I1' }, T0 + 1, undefined, 'tight')
+  expect(tight.delivery?.exhausted).toEqual({ investigations: T0 + 1 })
+  // a task without delivery counts nothing
+  const plain = sonnetSpawn(dtask([sx('I1', { check: 'integration' })]), 'a1', 'I1')
+  expect(plain.delivery).toBeUndefined()
+})
+
+test('applySpawn counters: a nested child counts against the nested budget of the root unit task', () => {
+  const b = { ...nestedBoard(), delivery: dl() }
+  const out = applySpawn(b, { agentId: 'k1', subagentType: 'flowestra:haiku-worker', model: HAIKU, parentAgentId: 'par', nestedUnder: 't1:P', level: 2, childTier: 'haiku' }, T0)
+  expect(out.delivery?.used.nested).toBe(1)
+})
+
+test('bumpDelivery: writes, expensive and blocking counters, exhausted at the limit; none without delivery', () => {
+  const b = dtd([sw('W')])
+  const w = bumpDelivery(b, null, { writes: 2 }, T0)
+  expect(w.delivery?.writes).toBe(2)
+  const e = bumpDelivery(bumpDelivery(b, 't1', { expensive: 5 }, T0), 't1', { expensive: 1 }, T0 + 3)
+  expect(e.delivery?.used.expensive).toBe(6)
+  expect(e.delivery?.exhausted).toEqual({ expensive: T0 + 3 })
+  const bl = bumpDelivery(b, 't1', { blocking: 2 }, T0 + 4, 'generous')
+  expect(bl.delivery?.exhausted).toEqual({})
+  expect(bumpDelivery(dtask([sw('W')]), null, { writes: 1 }, T0).delivery).toBeUndefined()
+  // a parked task
+  const parked: Board = { ...emptyBoard(T0), taskId: 't2', parked: [{ ...slot('t1'), delivery: dl() }] }
+  expect(bumpDelivery(parked, 't1', { writes: 1 }, T0).parked?.[0]?.delivery?.writes).toBe(1)
+})
+
+test('applyComplete and declared done record writesEnd and delivery.ends', () => {
+  const b0 = boardWith(dtd([sw('W'), unit('N')], { writes: 3 }), live('a1', 'W'))
+  const b1 = runs(b0, 't1:W', 1)
+  const ended = applyComplete(b1, 'a1', { reason: 'answer' }, T0 + 5)
+  expect(ended.unitRuns?.['t1:W']?.writesEnd).toBe(3)
+  expect(ended.delivery?.ends).toEqual({ W: 3 })
+  // a task without delivery: no record
+  const plain = applyComplete(runs(boardWith(dtask([sw('W')]), live('a1', 'W')), 't1:W', 1), 'a1', { reason: 'answer' }, T0 + 5)
+  expect(plain.unitRuns?.['t1:W']?.writesEnd).toBeUndefined()
+  // a declared unit that becomes done through mark gets it; one already done keeps its value
+  const marked = applyBoardUpdate(b0, { mark: { N: 'done' } }, T0 + 6)
+  expect(marked.delivery?.ends).toEqual({ N: 3 })
+  expect(marked.unitRuns?.['t1:N']?.writesEnd).toBe(3)
+  const more = applyBoardUpdate({ ...marked, delivery: { ...marked.delivery!, writes: 5 } }, { mark: { N: 'done' } }, T0 + 7)
+  expect(more.delivery?.ends).toEqual({ N: 3 })
+  const sent = applyBoardUpdate(b0, { units: [{ ...unit('N'), declared: 'done' }, sw('W')] }, T0 + 6)
+  expect(sent.delivery?.ends).toEqual({ N: 3 })
+})
+
+test('counters live on the slot and survive park and switch', () => {
+  let b = dtd([sx('X1', { check: 'integration' })], { writes: 4 })
+  b = sonnetSpawn(b, 'a1', 'X1')
+  const used = b.delivery?.used
+  const switched = applyBoardUpdate(b, { taskId: 't2' }, T0 + 1)
+  expect(switched.delivery).toBeUndefined()
+  expect(slotOf(switched, 't1')?.delivery?.used).toEqual(used)
+  expect(slotOf(switched, 't1')?.delivery?.writes).toBe(4)
+  const back = applyBoardUpdate(switched, { taskId: 't1' }, T0 + 2)
+  expect(back.delivery?.used).toEqual(used)
+  expect(back.delivery?.writes).toBe(4)
+  expect(bumpDelivery(switched, 't1', { writes: 1 }, T0).parked?.[0]?.delivery?.writes).toBe(5)
+})
+
+// ---- gate rules ----
+
+const opusSpawn = (name: string, over: Partial<SpawnRequest> = {}) => req({ subagentType: 'flowestra:opus-worker', workerTier: 'opus', name, ...over })
+const reviewU = (id: string, over: Partial<Unit> = {}): Unit => tiered(id, 'opus', { kind: 'review', ...over })
+const used = (over: Partial<Delivery['used']>): Partial<Delivery> => ({ used: { ...dl().used, ...over } })
+
+test('G-DM1 refuses a full check before the task is implemented, outside production', () => {
+  const b = dtd([sw('I'), sx('F', { check: 'full' })])
+  expect(spawnCheck(b, sreq('F'))).toBe(
+    'Spawn refused: unit "F" is a full check and task "t1" is not implemented yet (implementation units I). In experimental mode the whole approved spec is built first: start the remaining implementation units, then the full check.',
+  )
+  expect(spawnCheck(fin(b, 'I'), sreq('F'))).toBeNull()
+  expect(spawnCheck({ ...b, delivery: dl({ mode: 'production' }) }, sreq('F'))).toBeNull()
+  expect(spawnCheck({ ...b, delivery: undefined }, sreq('F'))).toBeNull()
+})
+
+test('G-FRESH refuses re-proving fresh proofs', () => {
+  const b = fin(dtd([sw('I'), proofU('B', ['build']), proofU('B2', ['build']), proofU('M', ['build', 'critical'])]), 'I', 'B')
+  expect(spawnCheck(b, sreq('B2'))).toBe(
+    'Spawn refused: unit "B2" would prove build, which accepted unit(s) B already prove with no source change since. Their result stands; give the unit justify naming a recorded finding if one needs it checked again.',
+  )
+  // one proof of two not held: allowed; a source write since: allowed; justify: allowed
+  expect(spawnCheck(b, sreq('M'))).toBeNull()
+  const written = { ...b, delivery: { ...b.delivery!, writes: 1 } }
+  expect(spawnCheck(written, sreq('B2'))).toBeNull()
+  const justified = { ...b, units: b.units.map(u => (u.id === 'B2' ? { ...u, justify: { reason: 'again' } } : u)) }
+  expect(spawnCheck(justified, sreq('B2'))).toBeNull()
+  expect(spawnCheck({ ...b, delivery: undefined }, sreq('B2'))).toBeNull()
+})
+
+test('G-REV1 refuses a second review without justify', () => {
+  const b = dtd([reviewU('V')], used({ reviews: 1 }))
+  expect(spawnCheck(b, opusSpawn('V'))).toBe(
+    'Spawn refused: task "t1" has had its 1 review(s) (experimental budget). Review later changes against the findings they affect: give this unit justify naming an open finding, and check targeted.',
+  )
+  expect(spawnCheck(dtd([reviewU('V')], used({ reviews: 0 })), opusSpawn('V'))).toBeNull()
+  expect(spawnCheck({ ...b, delivery: undefined }, opusSpawn('V'))).toBeNull()
+})
+
+test('G-REV2 needs an open finding and a targeted check', () => {
+  const text = 'Spawn refused: a review past the budget re-checks only what a finding affects: justify must name an open finding of task "t1" and the unit\'s check must be targeted.'
+  const over = used({ reviews: 1 })
+  const f1 = fnd('f1')
+  const ok = dtd([reviewU('V', { check: 'targeted', justify: { finding: 'f1', reason: 'r' } })], over, { findings: [f1] })
+  expect(spawnCheck(ok, opusSpawn('V'))).toBeNull()
+  expect(spawnCheck({ ...ok, findings: [] }, opusSpawn('V'))).toBe(text)
+  expect(spawnCheck({ ...ok, findings: [fnd('f1', { state: 'resolved' })] }, opusSpawn('V'))).toBe(text)
+  expect(spawnCheck({ ...ok, units: [reviewU('V', { check: 'full', justify: { finding: 'f1', reason: 'r' } })] }, opusSpawn('V'))).toBe(text)
+  expect(spawnCheck({ ...ok, units: [reviewU('V', { check: 'targeted', justify: { reason: 'r' } })] }, opusSpawn('V'))).toBe(text)
+})
+
+test('critical proofs are exempt from review, expensive and blocking budgets', () => {
+  const over = used({ reviews: 5, expensive: 9, blocking: 9 })
+  const rv = dtd([reviewU('V', { check: 'targeted', proves: ['critical'] })], over)
+  expect(spawnCheck(rv, opusSpawn('V'))).toBeNull()
+  const ex = dtd([sx('F', { check: 'full', proves: ['critical'] }), sx('D', { dependsOn: ['F'] })], over)
+  expect(spawnCheck(fin(ex, ex.units[0]!.id === 'F' ? 'D' : 'F'), sreq('F'))).toBeNull()
+  const bl = dtd([sx('P', { onPath: { why: 'w', alternative: 'a' }, check: 'integration', proves: ['critical'] }), sx('D', { dependsOn: ['P'] })], over)
+  expect(spawnCheck(bl, sreq('P'))).toBeNull()
+})
+
+test('G-INV5 past the task budget', () => {
+  const inv = { investigate: { finding: 'f1', question: 'q', value: 'v', stopWhen: 's' } }
+  const b = dtd([sx('I', inv)], used({ investigations: 2 }), { findings: [fnd('f1')] })
+  expect(spawnCheck(b, sreq('I'))).toBe(
+    'Spawn refused: task "t1" has used its 2 investigation(s) (experimental budget). Decide: deliver with the finding unresolved, defer it, isolate what it affects, or escalate to the user; after the user answers, send delivery renew investigations.',
+  )
+  expect(spawnCheck({ ...b, delivery: dl({ ...used({ investigations: 2 }), grants: { investigations: 1 } }) }, sreq('I'))).toBeNull()
+  expect(spawnCheck({ ...b, delivery: dl(used({ investigations: 1 })) }, sreq('I'))).toBeNull()
+  expect(spawnCheck({ ...b, delivery: undefined }, sreq('I'))).toBeNull()
+  expect(spawnCheck(b, sreq('I', { budgetScale: 'generous' }))).toBeNull()
+})
+
+test('G-INV4 threshold doubles with each grant on the finding', () => {
+  const inv = { investigate: { finding: 'f1', question: 'q', value: 'v', stopWhen: 's' } }
+  const units = [sx('I', inv), sx('P1', { ...inv, verdict: 'rejected' }), sx('P2', { ...inv, verdict: 'rejected' }), sx('P3', { ...inv, verdict: 'rejected' }), sx('P4', { ...inv, verdict: 'rejected' })]
+  const b = dtask(units, { findings: [fnd('f1')] })
+  expect(spawnCheck(b, sreq('I'))).toContain('has had 4 unsuccessful investigations')
+  expect(spawnCheck(dtask(units.slice(0, 4), { findings: [fnd('f1', { grants: 1 })] }), sreq('I'))).toBeNull()
+  expect(spawnCheck(dtask(units, { findings: [fnd('f1', { grants: 1 })] }), sreq('I'))).toContain('has had 4 unsuccessful')
+  expect(spawnCheck(dtask(units.slice(0, 3), { findings: [fnd('f1')] }), sreq('I'))).toContain('has had 2 unsuccessful')
+})
+
+test('G-REM1 refuses remedying an out-of-scope finding', () => {
+  const rm = sw('RM', { remedies: 'f1' })
+  for (const cause of ['pre-existing', 'environmental', 'infra', 'out-of-scope'] as const) {
+    const b = dtd([rm], {}, { findings: [fnd('f1', { cause })] })
+    expect(spawnCheck(b, sreq('RM'))).toBe(
+      `Spawn refused: finding "f1" is ${cause} and blocks no acceptance criterion: it is not repaired in this task. Use a workaround and name it in delivery limits, or record decision isolate or defer.`,
+    )
+  }
+  expect(spawnCheck(dtd([rm], {}, { findings: [fnd('f1', { cause: 'introduced' })] }), sreq('RM'))).toBeNull()
+  expect(spawnCheck(dtd([rm], {}, { findings: [fnd('f1', { cause: 'test-assumption' })] }), sreq('RM'))).toBeNull()
+  expect(spawnCheck(dtd([rm], {}, { findings: [fnd('f1', { cause: 'infra', class: 'blocking', blocks: ['RM'] })] }), sreq('RM'))).toContain('is held by blocking finding')
+  expect(spawnCheck(dtd([rm], {}, { findings: [fnd('f1', { cause: 'infra', class: 'blocking' })] }), sreq('RM'))).toBeNull()
+  expect(spawnCheck(dtask([rm], { findings: [fnd('f1', { cause: 'infra' })] }), sreq('RM'))).toBeNull()
+})
+
+test('G-REM3 refuses remedying a decided finding', () => {
+  const rm = sw('RM', { remedies: 'f1' })
+  const b = (decision: 'isolate' | 'defer' | 'escalate') => dtd([rm], {}, { findings: [fnd('f1', { cause: 'introduced', decision })] })
+  expect(spawnCheck(b('isolate'), sreq('RM'))).toBe('Spawn refused: finding "f1" is decided (isolate): it is not remedied further in this task.')
+  expect(spawnCheck(b('defer'), sreq('RM'))).toBe('Spawn refused: finding "f1" is decided (defer): it is not remedied further in this task.')
+  expect(spawnCheck(b('escalate'), sreq('RM'))).toBe(
+    'Spawn refused: finding "f1" is decided (escalate): it is not remedied further in this task until the user has answered and it is sent with state open.',
+  )
+  expect(spawnCheck({ ...b('isolate'), delivery: undefined }, sreq('RM'))).toBeNull()
+})
+
+test('G-REM2 refuses past the per-finding or per-task remediation budget', () => {
+  const rm = sw('RM', { remedies: 'f1' })
+  const tail = 'Record its decision: isolate what it affects, defer it, or escalate to the user; more attempts are not started without the user.'
+  const perFinding = dtd([rm], {}, { findings: [fnd('f1', { cause: 'introduced', remedied: 2 })] })
+  expect(spawnCheck(perFinding, sreq('RM'))).toBe(`Spawn refused: finding "f1" has had 2 remediation attempt(s) (experimental budget). ${tail}`)
+  const perTask = dtd([rm], used({ remediation: 3 }), { findings: [fnd('f1', { cause: 'introduced', remedied: 1 })] })
+  expect(spawnCheck(perTask, sreq('RM'))).toBe(`Spawn refused: task "t1" has used its 3 remediation attempt(s) (experimental budget). ${tail}`)
+  // a grant on the finding doubles its limit
+  expect(spawnCheck({ ...perFinding, findings: [fnd('f1', { cause: 'introduced', remedied: 2, grants: 1 })] }, sreq('RM'))).toBeNull()
+  expect(spawnCheck(dtd([rm], used({ remediation: 2 }), { findings: [fnd('f1', { cause: 'introduced', remedied: 1 })] }), sreq('RM'))).toBeNull()
+})
+
+test('G-EXP refuses past the expensive-run budget', () => {
+  const b = dtd([sx('X', { check: 'integration' })], used({ expensive: 6 }))
+  expect(spawnCheck(b, sreq('X'))).toBe(
+    'Spawn refused: task "t1" has used its 6 expensive run(s) (experimental budget). Decide: deliver with what is validated, defer the check, isolate, or escalate; after the user answers, send delivery renew expensive.',
+  )
+  expect(spawnCheck(dtd([sx('X', { check: 'targeted' })], used({ expensive: 6 })), sreq('X'))).toBeNull()
+  expect(spawnCheck({ ...b, delivery: dl({ ...used({ expensive: 6 }), grants: { expensive: 1 } }) }, sreq('X'))).toBeNull()
+  expect(spawnCheck({ ...b, delivery: undefined }, sreq('X'))).toBeNull()
+})
+
+test('G-BLK refuses past the blocking budget', () => {
+  const units = [sx('P', { onPath: { why: 'w', alternative: 'a' } }), sx('D', { dependsOn: ['P'] })]
+  const b = dtd(units, used({ blocking: 2 }))
+  expect(spawnCheck(b, sreq('P'))).toBe(
+    'Spawn refused: task "t1" has used its 2 blocking operation(s) (experimental budget). Let the units that wait on "P" go ahead without it (drop it from their dependsOn), or escalate; after the user answers, send delivery renew blocking.',
+  )
+  // nobody depends on it: not a blocking operation
+  expect(spawnCheck(dtd([units[0]!], used({ blocking: 2 })), sreq('P'))).toBeNull()
+  expect(spawnCheck({ ...b, delivery: undefined }, sreq('P'))).toBeNull()
+})
+
+test('the delivery rules run after G-CHK and keep their order (G-DM1 before G-EXP)', () => {
+  const b = dtd([sw('I'), sx('F', { check: 'full' })], used({ expensive: 6 }))
+  expect(spawnCheck(b, sreq('F'))).toContain('is not implemented yet')
+  const writing = boardWith(dtd([sw('I'), sx('F', { check: 'full' })]), live('w', 'I'))
+  expect(spawnCheck(writing, sreq('F'))).toContain('are still writing')
+})
+
+test('N9 refuses a nested worker past the task nested budget', () => {
+  const b = { ...nestedBoard(), delivery: dl(used({ nested: 4 })) }
+  expect(spawnCheck(b, req({ nested: true, parentAgentId: 'par' }))).toBe(
+    'Spawn refused: task "t1" has started its 4 nested worker(s) (experimental budget). Do the rest yourself, or escalate; after the user answers, the orchestrator sends delivery renew nested.',
+  )
+  expect(spawnCheck({ ...b, delivery: dl(used({ nested: 3 })) }, req({ nested: true, parentAgentId: 'par' }))).toBeNull()
+  expect(spawnCheck({ ...b, delivery: undefined }, req({ nested: true, parentAgentId: 'par' }))).toBeNull()
+  // N6 comes first
+  const full = boardWith(b, { ...mk('k1', 'done', T0), nestedUnder: 't1:P' }, { ...mk('k2', 'running'), nestedUnder: 't1:P' })
+  expect(spawnCheck(full, req({ nested: true, parentAgentId: 'par' }))).toContain('may start at most 2 nested worker(s)')
+})
+
+// ---- update rules ----
+
+const userAt = (b: Board, at: number): Board => ({ ...b, userTurnAt: at })
+
+test('U9 refuses a dependency on a full check without onPath', () => {
+  const b = dtd([sw('W')])
+  const dep = (over: Partial<Unit>) => [sx('E', over), sx('D', { dependsOn: ['E'] })]
+  expect(updateRefusal(b, { units: dep({ check: 'full' }) })).toBe('unit "E": units D wait on it and it is a full check: give it onPath ({why, alternative}) or let them go ahead without it')
+  expect(updateRefusal(b, { units: dep({ check: 'integration' }) })).toContain('it is a integration check')
+  expect(updateRefusal(b, { units: [reviewU('E'), sx('D', { dependsOn: ['E'] })] })).toBe('unit "E": units D wait on it and it is a review: give it onPath ({why, alternative}) or let them go ahead without it')
+  expect(updateRefusal(b, { units: dep({ resource: ['gpu', 'db'] }) })).toContain('it is holding gpu, db:')
+  expect(updateRefusal(b, { units: dep({ check: 'full', onPath: { why: 'w', alternative: 'a' } }) })).toBeNull()
+  expect(updateRefusal(b, { units: dep({ check: 'targeted' }) })).toBeNull()
+  expect(updateRefusal(dtask([sw('W')]), { units: dep({ check: 'full' }) })).toBeNull()
+})
+
+test('U10 changes the mode after work has started only after a user turn', () => {
+  const b = dtd([sw('W')], { modeAt: T0 })
+  const text = 'field "delivery": task "t1" is in experimental mode; after work has started it changes only when the user has answered since: tell the user what standard changes and send it after their answer'
+  expect(updateRefusal(b, { delivery: { mode: 'standard' } })).toBe(text)
+  expect(updateRefusal(userAt(b, T0 + 1), { delivery: { mode: 'standard' } })).toBeNull()
+  expect(updateRefusal(userAt(b, T0), { delivery: { mode: 'standard' } })).toBe(text)
+  expect(updateRefusal(b, { delivery: { mode: 'experimental' } })).toBeNull()
+  expect(updateRefusal({ ...b, phase: 'design' }, { delivery: { mode: 'standard' } })).toBeNull()
+  expect(updateRefusal(dtask([sw('W')], { phase: 'executing' }), { delivery: { mode: 'standard' } })).toBeNull()
+})
+
+test('U11b: an introduced blocking finding stops done; so does a finding with no cause', () => {
+  const b = dtd([sw('W')])
+  const text = (st: string) => `phase "done": finding "f1" is a blocking correctness issue (${st}); it is resolved, or the task stays open (close it instead if it is abandoned)`
+  expect(updateRefusal({ ...b, findings: [fnd('f1', { class: 'blocking', cause: 'introduced' })] }, { phase: 'done' })).toBe(text('open'))
+  expect(updateRefusal({ ...b, findings: [fnd('f1', { class: 'blocking', state: 'unresolved' })] }, { phase: 'done' })).toBe(text('unresolved'))
+  const ok = { ...b, findings: [fnd('f1', { class: 'blocking', cause: 'pre-existing', state: 'unresolved' })] }
+  expect(updateRefusal(ok, { phase: 'done' })).not.toBe(text('unresolved'))
+  expect(updateRefusal({ ...b, delivery: undefined, findings: [fnd('f1', { class: 'blocking' })] }, { phase: 'done' })).toBeNull()
+})
+
+test('U11 done below the mode state needs a recorded shortfall and a user turn after it', () => {
+  const b = fin(dtd([sw('I'), proofU('B', ['build'])]), 'I', 'B')
+  const text = 'phase "done": task "t1" is buildable and experimental mode needs safe-to-run (missing: an accepted critical check, run instructions, limits). Finish what is missing, or send delivery shortfall with the reason and set done after the user has answered'
+  expect(updateRefusal(b, { phase: 'done' })).toBe(text)
+  expect(updateRefusal(b, { phase: 'done', delivery: { shortfall: 'cut' } })).toBe(text)
+  const short = { ...b, delivery: { ...b.delivery!, shortfall: { reason: 'cut', at: T0 + 5 } } }
+  expect(updateRefusal(short, { phase: 'done' })).toBe(text)
+  expect(updateRefusal(userAt(short, T0 + 6), { phase: 'done' })).toBeNull()
+  expect(updateRefusal(userAt(short, T0 + 5), { phase: 'done' })).toBe(text)
+  expect(updateRefusal({ ...b, delivery: undefined }, { phase: 'done' })).toBeNull()
+  // the update's own units and marks count: accepting the check in the same call
+  const open = boardWith(dtd([sw('I'), proofU('B', ['build']), proofU('C', ['critical'])], READY), mk('ag-I', 'done', T0, 'I'), mk('ag-B', 'done', T0, 'B'), mk('ag-C', 'done', T0, 'C'))
+  const ends = { ...open, delivery: { ...open.delivery!, ends: { I: 0, B: 0, C: 0 } } }
+  expect(updateRefusal(ends, { phase: 'done', mark: { I: 'accepted', B: 'accepted', C: 'accepted' } })).toBeNull()
+  expect(updateRefusal(ends, { phase: 'done' })).toContain('is none')
+})
+
+test('U11c close needs a recorded shortfall (B2)', () => {
+  const b = fin(dtd([sw('I'), proofU('B', ['build'])]), 'I', 'B')
+  const text = 'close: task "t1" is buildable and experimental mode needs safe-to-run: send delivery shortfall with the reason in this update to close it below that'
+  expect(updateRefusal(b, { close: true })).toBe(text)
+  expect(updateRefusal(b, { close: true, delivery: { shortfall: 'abandoned' } })).toBeNull()
+  const earlier = { ...b, delivery: { ...b.delivery!, shortfall: { reason: 'cut', at: T0 } } }
+  expect(updateRefusal(earlier, { close: true })).toBeNull()
+  expect(updateRefusal({ ...b, delivery: undefined }, { close: true })).toBeNull()
+  expect(updateRefusal({ ...b, phase: 'done' }, { close: true })).toBeNull()
+  const ok = fin(dtd([sw('I'), proofU('B', ['build']), proofU('C', ['critical'])], READY), 'I', 'B', 'C')
+  expect(updateRefusal(ok, { close: true })).toBeNull()
+  // closing the task applies: it ends up closed with its delivery
+  const closed = applyBoardUpdate(b, { close: true, delivery: { shortfall: 'abandoned' } }, T0 + 1)
+  expect(slotOf(closed, 't1')?.delivery?.shortfall?.reason).toBe('abandoned')
+})
+
+test('U12 renew needs a spent budget', () => {
+  const b = dtd([sw('W')])
+  expect(updateRefusal(b, { delivery: { renew: 'expensive' } })).toBe('field "delivery": renew expensive: that budget is not spent')
+})
+
+test('U12b renew needs a user turn', () => {
+  const b = dtd([sw('W')], { exhausted: { expensive: T0 + 10 } })
+  const text = 'field "delivery": renew expensive: the user has not answered since the budget was spent; tell the user and ask'
+  expect(updateRefusal(b, { delivery: { renew: 'expensive' } })).toBe(text)
+  expect(updateRefusal(userAt(b, T0 + 10), { delivery: { renew: 'expensive' } })).toBe(text)
+  expect(updateRefusal(userAt(b, T0 + 11), { delivery: { renew: 'expensive' } })).toBeNull()
+  const renewed = applyBoardUpdate(userAt(b, T0 + 11), { delivery: { renew: 'expensive' } }, T0 + 12)
+  expect(renewed.delivery?.grants).toEqual({ expensive: 1 })
+  expect(renewed.delivery?.exhausted).toEqual({})
+})
+
+test('U13 reopening an unresolved finding needs a user turn', () => {
+  const b = dtd([sw('W')], {}, { findings: [fnd('f1', { state: 'unresolved', closedAt: T0 + 3, decision: 'isolate', decidedAt: T0 + 4, remedied: 2 })] })
+  const text = 'finding "f1": it was settled unresolved; it reopens only after the user has answered since (work does not renew its budget)'
+  expect(updateRefusal(b, { findings: [{ id: 'f1', state: 'open' }] })).toBe(text)
+  expect(updateRefusal(userAt(b, T0 + 3), { findings: [{ id: 'f1', state: 'open' }] })).toBe(text)
+  const ok = userAt(b, T0 + 4)
+  expect(updateRefusal(ok, { findings: [{ id: 'f1', state: 'open' }] })).toBeNull()
+  const reopened = applyBoardUpdate(ok, { findings: [{ id: 'f1', state: 'open' }] }, T0 + 5)
+  expect(reopened.findings?.[0]).toMatchObject({ state: 'open', grants: 1, remedied: 0 })
+  expect(reopened.findings?.[0]?.decision).toBeUndefined()
+  expect(reopened.findings?.[0]?.decidedAt).toBeUndefined()
+  // a task without delivery reopens at will (0.18.0)
+  expect(updateRefusal({ ...b, delivery: undefined }, { findings: [{ id: 'f1', state: 'open' }] })).toBeNull()
+  expect(applyBoardUpdate({ ...b, delivery: undefined }, { findings: [{ id: 'f1', state: 'open' }] }, T0).findings?.[0]?.grants).toBeUndefined()
+})
+
+test('U14 remedies and justify.finding name findings of the task', () => {
+  const b = dtd([sw('W')], {}, { findings: [fnd('f1', { cause: 'introduced' })] })
+  expect(updateRefusal(b, { units: [sw('R', { remedies: 'zz' })] })).toBe('unit "R": remedies "zz" is not a finding of task "t1"; record it in findings first')
+  expect(updateRefusal(b, { units: [reviewU('V', { justify: { finding: 'zz', reason: 'r' } })] })).toBe('unit "V": justify.finding "zz" is not a finding of task "t1"; record it in findings first')
+  expect(updateRefusal(b, { units: [sw('R', { remedies: 'f1' })] })).toBeNull()
+  expect(updateRefusal(b, { units: [sw('R', { remedies: 'f2' })], findings: [{ id: 'f2', class: 'relevant', note: 'n', cause: 'introduced' }] })).toBeNull()
+  expect(updateRefusal({ ...b, delivery: undefined }, { units: [sw('R', { remedies: 'zz' })] })).toBeNull()
+})
+
+test('U15 a remedied finding needs a cause', () => {
+  const b = dtd([sw('W')], {}, { findings: [fnd('f1')] })
+  expect(updateRefusal(b, { units: [sw('R', { remedies: 'f1' })] })).toBe(
+    'unit "R": finding "f1" has no cause; classify it (introduced, pre-existing, environmental, infra, test-assumption or out-of-scope) before remedying it',
+  )
+  expect(updateRefusal(b, { units: [sw('R', { remedies: 'f1' })], findings: [{ id: 'f1', cause: 'infra' }] })).toBeNull()
+  expect(updateRefusal({ ...b, delivery: undefined }, { units: [sw('R', { remedies: 'f1' })] })).toBeNull()
+})
+
+test('U16 a blocking finding leaves blocking only after a user turn', () => {
+  const b = dtd([sw('W')], {}, { findings: [fnd('f1', { class: 'blocking', at: T0 + 2 })] })
+  const text = 'finding "f1": a blocking finding leaves blocking by being resolved; it is reclassified only after the user has answered since it was recorded'
+  expect(updateRefusal(b, { findings: [{ id: 'f1', class: 'relevant' }] })).toBe(text)
+  expect(updateRefusal(userAt(b, T0 + 2), { findings: [{ id: 'f1', class: 'relevant' }] })).toBe(text)
+  expect(updateRefusal(userAt(b, T0 + 3), { findings: [{ id: 'f1', class: 'relevant' }] })).toBeNull()
+  expect(updateRefusal(b, { findings: [{ id: 'f1', state: 'resolved' }] })).toBeNull()
+  const pre = dtd([sw('W')], {}, { findings: [fnd('f1', { class: 'blocking', cause: 'pre-existing' })] })
+  expect(updateRefusal(pre, { findings: [{ id: 'f1', class: 'relevant' }] })).toBeNull()
+  expect(updateRefusal({ ...b, delivery: undefined }, { findings: [{ id: 'f1', class: 'relevant' }] })).toBeNull()
+})
+
+test('U17 a blocking defect the change introduced is not isolated or deferred', () => {
+  const b = dtd([sw('W')], {}, { findings: [fnd('f1', { class: 'blocking', cause: 'introduced' })] })
+  const text = (w: string) => `finding "f1": a blocking defect the change introduced is fixed, not ${w}; escalate it if it cannot be fixed`
+  expect(updateRefusal(b, { findings: [{ id: 'f1', decision: 'isolate' }] })).toBe(text('isolated'))
+  expect(updateRefusal(b, { findings: [{ id: 'f1', decision: 'defer' }] })).toBe(text('deferred'))
+  expect(updateRefusal(b, { findings: [{ id: 'f1', decision: 'escalate' }] })).toBeNull()
+  const none = dtd([sw('W')], {}, { findings: [fnd('f1', { class: 'blocking' })] })
+  expect(updateRefusal(none, { findings: [{ id: 'f1', decision: 'isolate' }] })).toBe(text('isolated'))
+  const pre = dtd([sw('W')], {}, { findings: [fnd('f1', { class: 'blocking', cause: 'pre-existing' })] })
+  expect(updateRefusal(pre, { findings: [{ id: 'f1', decision: 'isolate' }] })).toBeNull()
+  expect(updateRefusal({ ...b, delivery: undefined }, { findings: [{ id: 'f1', decision: 'isolate' }] })).toBeNull()
+  const applied = applyBoardUpdate(pre, { findings: [{ id: 'f1', decision: 'isolate' }] }, T0 + 8)
+  expect(applied.findings?.[0]).toMatchObject({ decision: 'isolate', decidedAt: T0 + 8 })
+})
+
+test('an introduced blocking finding caps below safe-to-run and cannot be isolated, deferred or shortfalled (U11b, U17)', () => {
+  const b = fin(dtd([sw('W', { check: 'targeted', proves: ['build', 'critical'] })], READY, { findings: [fnd('f1', { class: 'blocking', cause: 'introduced', state: 'unresolved' })] }), 'W')
+  expect(reportOf(b).state).toBe('buildable')
+  expect(updateRefusal(b, { findings: [{ id: 'f1', decision: 'isolate' }] })).toContain('is fixed, not isolated')
+  expect(updateRefusal(b, { findings: [{ id: 'f1', decision: 'defer' }] })).toContain('is fixed, not deferred')
+  const short = userAt({ ...b, delivery: { ...b.delivery!, shortfall: { reason: 'cut', at: T0 } } }, T0 + 1)
+  expect(updateRefusal(short, { phase: 'done' })).toContain('is a blocking correctness issue (unresolved)')
+})
+
+test('a pre-existing finding with decision isolate: remedy refused, other units ready, safe-to-run once limits name it', () => {
+  const f = fnd('f1', { cause: 'pre-existing', decision: 'isolate', decidedAt: T0 })
+  const units = [sw('W', { check: 'targeted', proves: ['build', 'critical'] }), sw('RM', { remedies: 'f1' }), sx('Other', { check: 'targeted' })]
+  const b = fin(dtd(units, { run: 'go' }, { findings: [f] }), 'W')
+  expect(spawnCheck(b, sreq('RM'))).toContain('is pre-existing and blocks no acceptance criterion')
+  expect(readyUnits(b)).toContain('Other')
+  // the remedy is dropped from the plan; the task still has to name the isolated finding
+  const dropped = { ...b, units: b.units.filter(u => u.id !== 'RM') }
+  expect(reportOf(dropped)).toMatchObject({ state: 'buildable', missing: ['limits naming f1'] })
+  expect(reportOf({ ...dropped, delivery: { ...b.delivery!, limits: 'f1 left as is' } }).state).toBe('safe-to-run')
+})
+
+test('a recorded finding adds no unit, holds only what it names, and leaves the objective', () => {
+  const b = applyBoardUpdate(dtd([sw('A'), sw('B')], {}, { objective: 'Ship it' }), { findings: [{ id: 'f1', class: 'blocking', note: 'n', blocks: ['A'], cause: 'introduced' }] }, T0 + 1)
+  expect(b.units.map(u => u.id)).toEqual(['A', 'B'])
+  expect(b.objective).toBe('Ship it')
+  expect(b.findings?.[0]?.cause).toBe('introduced')
+  expect(spawnCheck(b, sreq('A'))).toContain('is held by blocking finding "f1"')
+  expect(spawnCheck(b, sreq('B'))).toBeNull()
+})
+
+test('settleDelivery marks a remedied finding unresolved once its remediation budget is spent and no remedy is live', () => {
+  const rm = sw('RM', { remedies: 'f1' })
+  const spent = dtd([rm], {}, { findings: [fnd('f1', { cause: 'introduced', remedied: 2 })] })
+  const out = settleDelivery(spent, T0 + 9)
+  expect(out.remediation).toEqual([{ taskId: 't1', findingId: 'f1' }])
+  expect(out.board.findings?.[0]).toMatchObject({ state: 'unresolved', closedAt: T0 + 9 })
+  // a live remedy, an unspent budget, a decided finding and a never-remedied one are left alone
+  expect(settleDelivery(boardWith(spent, live('r', 'RM')), T0 + 9).remediation).toEqual([])
+  expect(settleDelivery(dtd([rm], {}, { findings: [fnd('f1', { cause: 'introduced', remedied: 1 })] }), T0).remediation).toEqual([])
+  expect(settleDelivery(dtd([rm], {}, { findings: [fnd('f1', { remedied: 2, decision: 'defer' })] }), T0).remediation).toEqual([])
+  expect(settleDelivery(dtd([rm], used({ remediation: 3 }), { findings: [fnd('f1')] }), T0).remediation).toEqual([])
+  expect(settleDelivery(dtd([rm], used({ remediation: 3 }), { findings: [fnd('f1', { remedied: 1 })] }), T0).remediation).toEqual([{ taskId: 't1', findingId: 'f1' }])
+  // a parked task is settled too
+  const parked: Board = { ...emptyBoard(T0), taskId: 't2', parked: [{ ...slot('t1'), units: [rm], findings: [fnd('f1', { remedied: 2 })], delivery: dl() }] }
+  expect(settleDelivery(parked, T0).remediation).toEqual([{ taskId: 't1', findingId: 'f1' }])
+  expect(settleDelivery(parked, T0).board.parked?.[0]?.delivery?.state).toBe('none')
+})
+
+test('settleFindings stamps closedAt on a delivery task only', () => {
+  const inv = { investigate: { finding: 'f1', question: 'q', value: 'v', stopWhen: 's' } }
+  const mkB = (withD: boolean) => dtask([sx('I', { ...inv, verdict: 'rejected' })], { findings: [fnd('f1')], ...(withD ? { delivery: dl() } : {}) })
+  expect(settleFindings(mkB(true), T0 + 4).board.findings?.[0]?.closedAt).toBe(T0 + 4)
+  expect(settleFindings(mkB(false), T0 + 4).board.findings?.[0]?.closedAt).toBeUndefined()
+})
+
+test('a task without delivery: phase done, reopen and reviews behave as 0.18.0', () => {
+  const b = dtask([sw('W'), reviewU('V')], { findings: [fnd('f1', { class: 'blocking', cause: 'introduced', state: 'unresolved' })], userTurnAt: undefined })
+  expect(updateRefusal(b, { phase: 'done' })).toBeNull()
+  expect(updateRefusal(b, { close: true })).toBeNull()
+  expect(updateRefusal(b, { findings: [{ id: 'f1', state: 'open' }] })).toBeNull()
+  expect(updateRefusal(b, { findings: [{ id: 'f1', class: 'relevant', decision: 'isolate' }] })).toBeNull()
+  expect(spawnCheck(b, opusSpawn('V'))).toBeNull()
+  expect(deliveryReport(b, 't1')).toEqual({ state: 'none', required: 'safe-to-run', missing: [], selfDeclared: false })
 })

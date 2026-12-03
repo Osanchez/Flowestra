@@ -1,8 +1,10 @@
 import { atom } from 'claude-code'
 import type { ModelUsage } from 'claude-code'
 
-import type { AgentBox, Board, BoxStatus, Finding, Live, Phase, Routed, Row, TaskKind, TaskSlot, Tier, Tokens, Unit, UngatedMark, WorkerModels } from '../types'
+import type { AgentBox, Board, BoxStatus, BudgetName, Delivery, DeliveryMode, DeliveryState, Finding, Live, Phase, Proof, Routed, Row, TaskKind, TaskSlot, Tier, Tokens, Unit, UngatedMark, WorkerModels } from '../types'
 import type { FindingPatch, MarkValue } from './board'
+import { atLeast, findingRemedyLimit, limitOf, requiredState } from './delivery'
+import type { BudgetScale } from './delivery'
 import { ALL_ON, offList, tierTitle } from './models'
 import { KINDS_BY_TIER, WRITE_KINDS } from './policy'
 
@@ -220,6 +222,7 @@ function activeSlot(board: Board): TaskSlot | null {
     activeAt: board.activeAt,
     ...(board.findings !== undefined ? { findings: board.findings } : {}),
     ...(board.objective !== undefined ? { objective: board.objective } : {}),
+    ...(board.delivery !== undefined ? { delivery: board.delivery } : {}),
   }
 }
 
@@ -236,6 +239,7 @@ function loadActive(board: Board, slot: TaskSlot | null, now: number): Board {
     activeAt: now,
     findings: slot?.findings,
     objective: slot?.objective,
+    delivery: slot?.delivery,
   }
 }
 
@@ -387,7 +391,7 @@ export type SpawnInfo = {
  * resumes an existing agent keeps that box's `taskId` and `routed`; when the
  * box belongs to another task than the active one, its unit link is kept too.
  */
-export function applySpawn(board: Board, info: SpawnInfo, now: number): Board {
+export function applySpawn(board: Board, info: SpawnInfo, now: number, defaultMode?: DeliveryMode, budgetScale?: BudgetScale): Board {
   const type = info.subagentType || DEFAULT_TYPE
   const prev = board.agents[info.agentId]
   const kept = info.resumed === true ? prev : undefined
@@ -442,9 +446,16 @@ export function applySpawn(board: Board, info: SpawnInfo, now: number): Board {
     : linked !== null && !ungated && !isNested && board.units.find(u => u.id === linked)?.tier
       ? { key: unitKey(board.taskId, linked) }
       : null
+  // 0.19.0: the first spawn of a unit of a delivery task (its unitRuns entry is created now) is counted.
+  const firstRun = runUnit !== null && kept === undefined && put1.unitRuns?.[runUnit.key] === undefined
   if (runUnit) {
     const run = put1.unitRuns?.[runUnit.key]
-    put1 = { ...put1, unitRuns: { ...(put1.unitRuns ?? {}), [runUnit.key]: { firstAt: run?.firstAt ?? now, attempts: (run?.attempts ?? 0) + 1, raises: run?.raises ?? 0 } } }
+    put1 = { ...put1, unitRuns: { ...(put1.unitRuns ?? {}), [runUnit.key]: { ...run, firstAt: run?.firstAt ?? now, attempts: (run?.attempts ?? 0) + 1, raises: run?.raises ?? 0 } } }
+  }
+  // 0.19.0: a nested child counts against the nested budget of the root unit's task.
+  if (freshNested && given(info.nestedUnder)) {
+    const k = info.nestedUnder.indexOf(':')
+    if (k >= 0) put1 = bumpDelivery(put1, info.nestedUnder.slice(0, k) || null, { nested: 1 }, now, budgetScale)
   }
   // 0.17.0: a started unit raises the wave and moves the phase to executing when it writes. Never backwards.
   const unit = !info.resumed && !ungated && !isNested && linked !== null ? board.units.find(u => u.id === linked) : undefined
@@ -452,7 +463,8 @@ export function applySpawn(board: Board, info: SpawnInfo, now: number): Board {
   const phase = unit.kind !== null && unit.kind !== undefined && WRITE_KINDS.includes(unit.kind) && (put1.phase === null || EARLY_PHASES.includes(put1.phase))
     ? 'executing'
     : put1.phase
-  return withObjective(board, { ...put1, wave: Math.max(put1.wave ?? 0, unit.wave), phase })
+  const started = withDelivery(board, withObjective(board, { ...put1, wave: Math.max(put1.wave ?? 0, unit.wave), phase }), defaultMode, now)
+  return firstRun ? countFirstSpawn(started, unit, now, budgetScale) : started
 }
 
 /** The first time the phase reaches executing, the task line becomes the objective (never cleared). */
@@ -568,6 +580,28 @@ export type CompleteInfo = { reason: 'answer' | 'aborted' | 'refusal' | 'error';
 
 /** A turn ended. Workers: answer → done, error/refusal → failed, aborted → stopped. Orchestrator → waiting. */
 export function applyComplete(board: Board, agentId: string | undefined, info: CompleteInfo, now: number): Board {
+  return stampEnd(completeBox(board, agentId, info, now), agentId)
+}
+
+/** 0.19.0: the ended agent's unit gets the task's write count at its end (writesEnd and delivery.ends). */
+function stampEnd(board: Board, agentId: string | undefined): Board {
+  const box = agentId === undefined ? undefined : board.agents[agentId]
+  if (!box || box.unitId === null || box.endedAt === null || ENDED.has(box.status) === false) return board
+  const taskId = boxTask(board, box)
+  const d = deliveryOf(board, taskId)
+  if (!d) return board
+  return stampUnit(board, taskId, box.unitId, d.writes, box.endedAt)
+}
+
+/** Records `writes` as the count at which unit `unitId` of task `taskId` ended: unitRuns[key].writesEnd and delivery.ends. */
+function stampUnit(board: Board, taskId: string | null, unitId: string, writes: number, now: number): Board {
+  const key = unitKey(taskId, unitId)
+  const run = board.unitRuns?.[key]
+  const withRun: Board = { ...board, unitRuns: { ...(board.unitRuns ?? {}), [key]: { firstAt: run?.firstAt ?? now, attempts: run?.attempts ?? 0, raises: run?.raises ?? 0, ...(run ?? {}), writesEnd: writes } } }
+  return mapDelivery(withRun, taskId, d => ({ ...d, ends: { ...(d.ends ?? {}), [unitId]: writes } }))
+}
+
+function completeBox(board: Board, agentId: string | undefined, info: CompleteInfo, now: number): Board {
   const box = boxFor(board, agentId, now)
   if (agentId === undefined) {
     return put(board, { ...box, status: 'waiting', reason: null, endedAt: now, lastEventAt: now })
@@ -687,6 +721,7 @@ export type BoardUpdate = {
   units?: Unit[]
   findings?: FindingPatch[]
   mark?: Record<string, MarkValue>
+  delivery?: { mode?: DeliveryMode; run?: string; limits?: string; shortfall?: string; renew?: BudgetName }
 }
 
 /**
@@ -716,7 +751,7 @@ export type BoardUpdate = {
  * upserted by id; the objective is set to the task line when the phase first
  * reaches executing; a started unit whose budget number rose has one more raise.
  */
-export function applyBoardUpdate(board: Board, update: BoardUpdate, now: number): Board {
+export function applyBoardUpdate(board: Board, update: BoardUpdate, now: number, defaultMode?: DeliveryMode): Board {
   let next = board
   if (given(update.taskId)) next = switchTo(next, update.taskId, now)
   else if (next.taskId === null) next = switchTo(next, nextTaskId(next), now)
@@ -734,8 +769,11 @@ export function applyBoardUpdate(board: Board, update: BoardUpdate, now: number)
     next = { ...next, units: markUnits(next.units, update.mark) }
     next = applyUnits(next, next.units)
   }
-  if (update.findings !== undefined) next = { ...next, findings: upsertFindings(next.findings ?? [], update.findings, now) }
   next = withObjective(before, next)
+  next = withDelivery(before, next, defaultMode, now, update.delivery !== undefined)
+  if (update.findings !== undefined) next = { ...next, findings: upsertFindings(next.findings ?? [], update.findings, now, next.delivery !== undefined) }
+  if (update.delivery !== undefined) next = patchDelivery(next, update.delivery, now)
+  next = stampDeclared(before, next, now)
   if (update.units !== undefined) next = countRaises(next, before.units, update.units)
   if (update.close === true) next = closeActive(next, now)
   return next
@@ -751,12 +789,16 @@ function markUnits(units: readonly Unit[], mark: Record<string, MarkValue>): Uni
 }
 
 /** The findings with the patches applied by id: new ones open at `now`, known ones merged (blocks cleared when the class leaves blocking); ordered by `at`. */
-function upsertFindings(findings: readonly Finding[], patches: readonly FindingPatch[], now: number): Finding[] {
+function upsertFindings(findings: readonly Finding[], patches: readonly FindingPatch[], now: number, delivery = false): Finding[] {
   const out = findings.map(f => ({ ...f, blocks: [...f.blocks] }))
   for (const p of patches) {
     const i = out.findIndex(f => f.id === p.id)
     if (i < 0) {
-      out.push({ id: p.id, class: p.class ?? 'relevant', note: p.note ?? '', blocks: [...(p.blocks ?? [])], state: p.state ?? 'open', at: now })
+      out.push({
+        id: p.id, class: p.class ?? 'relevant', note: p.note ?? '', blocks: [...(p.blocks ?? [])], state: p.state ?? 'open', at: now,
+        ...(p.cause !== undefined ? { cause: p.cause } : {}),
+        ...(p.decision !== undefined ? { decision: p.decision, decidedAt: now } : {}),
+      })
       continue
     }
     const f = out[i]!
@@ -768,6 +810,20 @@ function upsertFindings(findings: readonly Finding[], patches: readonly FindingP
       state: p.state ?? f.state,
       blocks: cls !== 'blocking' && f.class === 'blocking' ? [] : p.blocks !== undefined ? [...p.blocks] : f.blocks,
     }
+    const g = out[i]!
+    if (p.cause !== undefined) g.cause = p.cause
+    if (p.decision !== undefined) {
+      g.decision = p.decision
+      g.decidedAt = now
+    }
+    if (delivery && p.state === 'open' && f.state === 'unresolved') {
+      // a reopened finding is one more grant (U13 passed): its remediation budget renews, its decision clears
+      g.grants = (f.grants ?? 0) + 1
+      g.remedied = 0
+      delete g.decision
+      delete g.decidedAt
+    }
+    if (delivery && g.state !== f.state && g.state !== 'open') g.closedAt = now
   }
   return out.map((f, i) => ({ f, i })).sort((a, b) => a.f.at - b.f.at || a.i - b.i).map(x => x.f)
 }
@@ -1259,6 +1315,7 @@ export type SpawnRequest = {
   briefChars?: number | null // the brief's length with its context inlined
   now?: number
   nestedDepthMax?: number // the nestedDepth setting
+  budgetScale?: BudgetScale // 0.19.0: the deliveryBudgets setting; absent = default
   lead?: boolean // the call named a lead type
 }
 
@@ -1700,7 +1757,7 @@ function discipline(board: Board, req: SpawnRequest, u: Unit, tier: Tier): strin
       if (x.id === u.id || x.investigate?.finding !== f.id) continue
       if (x.verdict === 'rejected' || x.declared === 'failed' || unitState(board, x) === 'failed') failed.add(x.id)
     }
-    if (failed.size >= 2) {
+    if (failed.size >= 2 * (1 + (f.grants ?? 0))) {
       return `Spawn refused: finding "${f.id}" has had ${failed.size} unsuccessful investigations (units ${[...failed].sort().join(', ')}). It stays unresolved: continue independent work, or ask the user.`
     }
   }
@@ -1716,7 +1773,7 @@ function discipline(board: Board, req: SpawnRequest, u: Unit, tier: Tier): strin
       return `Spawn refused: unit "${u.id}" is a ${u.check} check and unit(s) ${writing.map(x => x.id).join(', ')} are still writing. Nothing is tested against partial work: start independent units now and spawn the check when they finish.`
     }
   }
-  return briefRules(board, req)
+  return deliveryRules(board, req, u) ?? briefRules(board, req)
 }
 
 const TIER_RANK: Record<Tier, number> = { opus: 3, sonnet: 2, haiku: 1 }
@@ -1747,9 +1804,338 @@ function nestedCheck(board: Board, req: SpawnRequest): string | null {
   if (Object.values(board.agents).filter(b => b.nestedUnder === root.key).length >= delegate.workers) {
     return `Spawn refused: unit "${rootId}" may start at most ${delegate.workers} nested worker(s) and has started them. Do the rest yourself.`
   }
+  const rootTask = deliveryOf(board, root.key.slice(0, root.key.indexOf(':')) || null)
+  if (rootTask && rootTask.used.nested >= limitOf(rootTask.mode, req.budgetScale ?? 'default', 'nested', rootTask.grants)) {
+    const t = root.key.slice(0, root.key.indexOf(':'))
+    return `Spawn refused: task "${t}" has started its ${rootTask.used.nested} nested worker(s) (${rootTask.mode} budget). Do the rest yourself, or escalate; after the user answers, the orchestrator sends delivery renew nested.`
+  }
   const hit = budgetHit(board, root.key, root.unit, req.now, false)
   if (hit !== null) return denyBudget(hit, root.unit)
   return briefRules(board, req)
+}
+
+// ---- 0.19.0 delivery velocity: the task's delivery record, derivation, gate and update rules (pure) ----
+
+const CAUSE_NOT_REPAIRED: readonly string[] = ['pre-existing', 'environmental', 'infra', 'out-of-scope']
+const PAST_EXECUTING: readonly Phase[] = ['executing', 'testing', 'review', 'done']
+
+/** The delivery record of task `taskId` (active, parked or closed), or undefined. */
+function deliveryOf(board: Board, taskId: string | null): Delivery | undefined {
+  if (taskId === board.taskId) return board.delivery
+  if (taskId === null) return undefined
+  return [...parkedOf(board), ...closedOf(board)].find(s => s.taskId === taskId)?.delivery
+}
+
+/** `board` with `fn` applied to the delivery of the active or a parked task; unchanged when the task has none. */
+function mapDelivery(board: Board, taskId: string | null, fn: (d: Delivery) => Delivery): Board {
+  if (taskId === board.taskId) return board.delivery ? { ...board, delivery: fn(board.delivery) } : board
+  const parked = parkedOf(board)
+  const i = parked.findIndex(s => s.taskId === taskId)
+  const d = i >= 0 ? parked[i]!.delivery : undefined
+  if (i < 0 || !d) return board
+  return { ...board, parked: parked.map((s, k) => (k === i ? { ...s, delivery: fn(d) } : s)) }
+}
+
+export function newDelivery(mode: DeliveryMode, now: number): Delivery {
+  return {
+    mode,
+    modeAt: now,
+    state: 'none',
+    stateAt: now,
+    used: { investigations: 0, reviews: 0, remediation: 0, expensive: 0, blocking: 0, nested: 0 },
+    grants: {},
+    exhausted: {},
+    writes: 0,
+  }
+}
+
+/**
+ * Attaches `delivery` the first time the phase becomes executing (same transition as `withObjective`) when
+ * the task has a tier unit with a writing kind and a default mode was given, or whenever `forced`.
+ * A task loaded at or past executing without one keeps none.
+ */
+function withDelivery(before: Board, after: Board, defaultMode: DeliveryMode | undefined, now: number, forced = false): Board {
+  if (after.delivery !== undefined) return after
+  const becameExecuting = before.phase !== 'executing' && after.phase === 'executing'
+  const writer = after.units.some(u => unitTier(u) !== null && isWriting(u.kind))
+  if (!forced && !(defaultMode !== undefined && becameExecuting && writer)) return after
+  return { ...after, delivery: newDelivery(defaultMode ?? 'experimental', now) }
+}
+
+/** The AgentBoard `delivery` patch on the active task: mode, run, limits, shortfall, renew. */
+function patchDelivery(board: Board, p: NonNullable<BoardUpdate['delivery']>, now: number): Board {
+  return mapDelivery(board, board.taskId, d => {
+    const out: Delivery = { ...d, grants: { ...d.grants }, exhausted: { ...d.exhausted } }
+    if (p.mode !== undefined && p.mode !== d.mode) {
+      out.mode = p.mode
+      out.modeAt = now
+    }
+    if (p.run !== undefined) out.run = p.run
+    if (p.limits !== undefined) out.limits = p.limits
+    if (p.shortfall !== undefined) out.shortfall = { reason: p.shortfall, at: now }
+    if (p.renew !== undefined) {
+      out.grants[p.renew] = (out.grants[p.renew] ?? 0) + 1
+      delete out.exhausted[p.renew]
+    }
+    return out
+  })
+}
+
+/** A declared unit that became done in this update records the task's write count (0.19.0 freshness). */
+function stampDeclared(before: Board, after: Board, now: number): Board {
+  const d = after.delivery
+  if (!d || after.taskId === null) return after
+  let out = after
+  for (const u of after.units) {
+    if (u.declared !== 'done') continue
+    if (before.units.some(k => k.id === u.id && k.declared === 'done')) continue
+    out = stampUnit(out, after.taskId, u.id, d.writes, now)
+  }
+  return out
+}
+
+export type DeliveryBump = Partial<Record<BudgetName | 'writes', number>>
+
+function bumped(d: Delivery, bump: DeliveryBump, now: number, scale: BudgetScale): Delivery {
+  const out: Delivery = { ...d, used: { ...d.used }, exhausted: { ...d.exhausted } }
+  if (bump.writes) out.writes = d.writes + bump.writes
+  for (const name of Object.keys(bump) as Array<BudgetName | 'writes'>) {
+    if (name === 'writes' || !bump[name]) continue
+    out.used[name] = d.used[name] + bump[name]!
+    if (out.used[name] >= limitOf(d.mode, scale, name, d.grants) && out.exhausted[name] === undefined) out.exhausted[name] = now
+  }
+  return out
+}
+
+/**
+ * Guard-side counters for task `taskId` (null: the active task): source writes into `delivery.writes`, and
+ * budget uses (expensive runs, blocking passes, ...) into `delivery.used`; a budget that reaches its limit
+ * gets `exhausted[name] = now`. A task without `delivery`: the board unchanged.
+ */
+export function bumpDelivery(board: Board, taskId: string | null, bump: DeliveryBump, now: number, scale: BudgetScale = 'default'): Board {
+  return mapDelivery(board, taskId ?? board.taskId, d => bumped(d, bump, now, scale))
+}
+
+const isExempt = (u: Unit): boolean => u.proves?.includes('critical') === true
+
+/** First spawn of a unit of a delivery task (its unitRuns entry was just created): the counters of spec 3.5. */
+function countFirstSpawn(board: Board, u: Unit, now: number, scale: BudgetScale = 'default'): Board {
+  if (!board.delivery) return board
+  const bump: DeliveryBump = {}
+  if (u.investigate) bump.investigations = 1
+  if (u.kind === 'review' && !isExempt(u)) bump.reviews = 1
+  let out = board
+  if (u.remedies !== undefined) {
+    bump.remediation = 1
+    out = { ...out, findings: (out.findings ?? []).map(f => (f.id === u.remedies ? { ...f, remedied: (f.remedied ?? 0) + 1 } : f)) }
+  }
+  if ((u.check === 'integration' || u.check === 'full') && !isExempt(u)) bump.expensive = 1
+  if (u.onPath && board.units.some(x => x.dependsOn.includes(u.id))) bump.blocking = 1
+  return Object.keys(bump).length === 0 ? out : bumpDelivery(out, board.taskId, bump, now, scale)
+}
+
+// ---- derivation (spec 3.5) ----
+
+export type DeliveryReport = { state: DeliveryState; required: DeliveryState; missing: string[]; selfDeclared: boolean }
+
+type ProofUnit = { unit: Unit; tierless: boolean; fresh: boolean }
+
+/** The units of the task with `check` that prove `p`, finished successfully, with whether each is fresh. */
+function proofUnits(board: Board, taskId: string | null, units: readonly Unit[], d: Delivery, p: Proof): ProofUnit[] {
+  const out: ProofUnit[] = []
+  for (const u of units) {
+    if (!u.check || !u.proves?.includes(p)) continue
+    const tierless = unitTier(u) === null
+    if (!finishedOk(board, taskId, u)) continue
+    const end = d.ends?.[u.id] ?? board.unitRuns?.[unitKey(taskId, u.id)]?.writesEnd
+    out.push({ unit: u, tierless, fresh: end === d.writes })
+  }
+  return out
+}
+
+/** Tier unit: done and accepted; no tier: declared done. */
+function finishedOk(board: Board, taskId: string | null, u: Unit): boolean {
+  return unitTier(u) !== null ? unitState(board, u, taskId) === 'done' && u.verdict === 'accepted' : u.declared === 'done'
+}
+
+/** Derives the task's completion state from its units, findings, `run` and `limits` (spec 3.5, with B1 and B7). */
+export function deliveryReport(board: Board, taskId: string | null = board.taskId): DeliveryReport {
+  const slot = taskId === null ? null : slotOf(board, taskId)
+  const d = slot?.delivery
+  if (!slot || !d) return { state: 'none', required: 'safe-to-run', missing: [], selfDeclared: false }
+  const required = requiredState(d.mode)
+  const units = slot.units
+  const findings = slot.findings ?? []
+  const listIds = (xs: readonly { id: string }[]) => xs.map(x => x.id).join(', ')
+  let state: DeliveryState = 'none'
+  let selfDeclared = false
+  const fail = (missing: string[]): DeliveryReport => ({ state, required, missing, selfDeclared })
+  // 1. implemented (B1: writing tier units and units without check or investigate; a writing unit with check also proves)
+  const mustFinish = units.filter(u => (unitTier(u) !== null && isWriting(u.kind)) || (!u.check && !u.investigate))
+  const unfinished = mustFinish.filter(u => !finishedOk(board, taskId, u))
+  const openBlocking = findings.filter(f => f.class === 'blocking' && f.state === 'open')
+  if (units.length === 0 || unfinished.length > 0 || openBlocking.length > 0) {
+    const missing: string[] = []
+    if (units.length === 0) missing.push('implementation units none declared')
+    else if (unfinished.length > 0) missing.push(`implementation units ${listIds(unfinished)}`)
+    if (openBlocking.length > 0) missing.push(`resolving blocking finding ${listIds(openBlocking)}`)
+    return fail(missing)
+  }
+  state = 'implemented'
+  // a proof of `p` that is fresh; `else` the missing phrase
+  const proof = (p: Proof, what: string, ok: (u: Unit) => boolean = () => true): string | null => {
+    const found = proofUnits(board, taskId, units, d, p).filter(x => ok(x.unit))
+    const fresh = found.filter(x => x.fresh).sort((a, b) => Number(a.tierless) - Number(b.tierless))[0]
+    if (fresh) {
+      if (fresh.tierless) pending = true
+      return null
+    }
+    return found.length > 0 ? `a fresh ${p} check (sources changed since ${found[0]!.unit.id})` : what
+  }
+  let pending = false
+  // 2. buildable
+  let miss = proof('build', 'an accepted build check')
+  if (miss) return fail([miss])
+  state = 'buildable'
+  selfDeclared = pending
+  // 3. safe-to-run
+  const missing3: string[] = []
+  pending = false
+  miss = proof('critical', 'an accepted critical check')
+  if (miss) missing3.push(miss)
+  const capping = findings.filter(f => f.class === 'blocking' && (f.state === 'open' || f.state === 'unresolved') && !(f.decision === 'isolate' && f.cause !== undefined && CAUSE_NOT_REPAIRED.includes(f.cause)))
+  if (capping.length > 0) missing3.push(`resolving blocking finding ${listIds(capping)}`)
+  if (!given(d.run)) missing3.push('run instructions')
+  const named = [...findings.filter(f => f.class === 'correction' && f.state === 'open'), ...findings.filter(f => f.decision === 'isolate' && f.state !== 'resolved')]
+  const namedIds = [...new Set(named.map(f => f.id))]
+  const limits = d.limits ?? ''
+  if (!given(limits) || namedIds.some(id => !limits.includes(id))) missing3.push(namedIds.length > 0 ? `limits naming ${namedIds.join(', ')}` : 'limits')
+  if (missing3.length > 0) return fail(missing3)
+  state = 'safe-to-run'
+  selfDeclared = selfDeclared || pending
+  // 4. validated
+  const missing4: string[] = []
+  pending = false
+  miss = proof('regression', 'an accepted regression check (integration or full)', u => u.check === 'integration' || u.check === 'full')
+  if (miss) missing4.push(miss.startsWith('a fresh') ? miss : 'an accepted regression check (integration or full)')
+  const corrections = findings.filter(f => f.class === 'correction' && f.state === 'open')
+  if (corrections.length > 0) missing4.push(`fixing correction ${listIds(corrections)}`)
+  if (missing4.length > 0) return fail(missing4)
+  state = 'validated'
+  selfDeclared = selfDeclared || pending
+  // 5. production-ready
+  const missing5: string[] = []
+  pending = false
+  if (d.mode !== 'production') missing5.push('mode production')
+  miss = proof('release', 'an accepted release check (full)', u => u.check === 'full')
+  if (miss) missing5.push(miss.startsWith('a fresh') ? miss : 'an accepted release check (full)')
+  if (!units.some(u => unitTier(u) !== null && u.kind === 'review' && finishedOk(board, taskId, u))) missing5.push('an accepted review')
+  const loose = findings.filter(f => (f.class === 'relevant' || f.class === 'unverified') && f.state === 'open')
+  if (loose.length > 0) missing5.push(`closing finding ${listIds(loose)}`)
+  if (missing5.length > 0) return fail(missing5)
+  return { state: 'production-ready', required, missing: [], selfDeclared: selfDeclared || pending }
+}
+
+/** Findings of the task (active or parked) that have a live remedy agent. */
+function remedyLive(board: Board, taskId: string, units: readonly Unit[], findingId: string): boolean {
+  return units.some(u => u.remedies === findingId && Object.values(board.agents).some(b => isLive(b) && inSubtree(board, b, unitKey(taskId, u.id))))
+}
+
+/**
+ * For the active and parked tasks with `delivery`: writes `state`, `stateAt` and `selfDeclared` from the derivation, and marks
+ * `unresolved` (with `closedAt`) an open, undecided finding that has been remedied and whose remediation budget is spent
+ * while no remedy unit of it is live.
+ */
+export function settleDelivery(
+  board: Board,
+  now: number,
+  scale: BudgetScale = 'default',
+): { board: Board; changes: Array<{ taskId: string; from: DeliveryState; to: DeliveryState }>; remediation: Array<{ taskId: string; findingId: string }> } {
+  const changes: Array<{ taskId: string; from: DeliveryState; to: DeliveryState }> = []
+  const remediation: Array<{ taskId: string; findingId: string }> = []
+  const settleTask = (b: Board, taskId: string): Board => {
+    const slot = slotOf(b, taskId)
+    const d = slot?.delivery
+    if (!slot || !d) return b
+    let findings = slot.findings
+    for (const f of slot.findings ?? []) {
+      if (f.state !== 'open' || f.decision !== undefined || (f.remedied ?? 0) < 1) continue
+      const spent = (f.remedied ?? 0) >= findingRemedyLimit(d.mode, scale, f.grants) || d.used.remediation >= limitOf(d.mode, scale, 'remediation', d.grants)
+      if (!spent || remedyLive(b, taskId, slot.units, f.id)) continue
+      findings = (findings ?? []).map(x => (x.id === f.id ? { ...x, state: 'unresolved' as const, closedAt: now } : x))
+      remediation.push({ taskId, findingId: f.id })
+    }
+    const withFindings: Board = findings === slot.findings ? b : taskId === b.taskId ? { ...b, findings } : { ...b, parked: parkedOf(b).map(s => (s.taskId === taskId ? { ...s, findings } : s)) }
+    const r = deliveryReport(withFindings, taskId)
+    const was = d.state
+    if (r.state !== was) changes.push({ taskId, from: was, to: r.state })
+    return mapDelivery(withFindings, taskId, x => ({ ...x, state: r.state, stateAt: r.state !== x.state ? now : x.stateAt, selfDeclared: r.selfDeclared }))
+  }
+  let next = board
+  if (board.taskId !== null) next = settleTask(next, board.taskId)
+  for (const s of parkedOf(board)) next = settleTask(next, s.taskId)
+  return { board: next, changes, remediation }
+}
+
+/** G-DM1 ... G-BLK: the delivery rules of a spawn in the main loop; null when the task has no `delivery`. */
+function deliveryRules(board: Board, req: SpawnRequest, u: Unit): string | null {
+  const d = board.delivery
+  if (!d) return null
+  const t = board.taskId ?? ''
+  const scale = req.budgetScale ?? 'default'
+  const lim = (name: BudgetName) => limitOf(d.mode, scale, name, d.grants)
+  const exempt = isExempt(u)
+  if (u.check === 'full' && d.mode !== 'production') {
+    const r = deliveryReport(board, board.taskId)
+    if (r.state === 'none') {
+      return `Spawn refused: unit "${u.id}" is a full check and task "${t}" is not implemented yet (${r.missing.join(', ')}). In ${d.mode} mode the whole approved spec is built first: start the remaining implementation units, then the full check.`
+    }
+  }
+  if (u.check && u.proves && u.proves.length > 0 && !u.justify) {
+    const holders = u.proves.map(p => proofUnits(board, board.taskId, board.units.filter(x => x.id !== u.id), d, p).filter(x => x.fresh))
+    if (holders.every(h => h.length > 0)) {
+      const idList = [...new Set(holders.flat().map(h => h.unit.id))]
+      return `Spawn refused: unit "${u.id}" would prove ${u.proves.join(', ')}, which accepted unit(s) ${idList.join(', ')} already prove with no source change since. Their result stands; give the unit justify naming a recorded finding if one needs it checked again.`
+    }
+  }
+  if (u.kind === 'review' && !exempt && d.used.reviews >= lim('reviews')) {
+    if (!u.justify) {
+      return `Spawn refused: task "${t}" has had its ${d.used.reviews} review(s) (${d.mode} budget). Review later changes against the findings they affect: give this unit justify naming an open finding, and check targeted.`
+    }
+    const f = given(u.justify.finding) ? (board.findings ?? []).find(x => x.id === u.justify!.finding) : undefined
+    if (!f || f.state !== 'open' || u.check !== 'targeted') {
+      return `Spawn refused: a review past the budget re-checks only what a finding affects: justify must name an open finding of task "${t}" and the unit's check must be targeted.`
+    }
+  }
+  if (u.investigate && d.used.investigations >= lim('investigations')) {
+    return `Spawn refused: task "${t}" has used its ${d.used.investigations} investigation(s) (${d.mode} budget). Decide: deliver with the finding unresolved, defer it, isolate what it affects, or escalate to the user; after the user answers, send delivery renew investigations.`
+  }
+  if (u.remedies !== undefined) {
+    const f = (board.findings ?? []).find(x => x.id === u.remedies)
+    if (f) {
+      if (f.cause !== undefined && CAUSE_NOT_REPAIRED.includes(f.cause) && f.class !== 'blocking') {
+        return `Spawn refused: finding "${f.id}" is ${f.cause} and blocks no acceptance criterion: it is not repaired in this task. Use a workaround and name it in delivery limits, or record decision isolate or defer.`
+      }
+      if (f.decision !== undefined) {
+        const tail = f.decision === 'escalate' ? ' until the user has answered and it is sent with state open' : ''
+        return `Spawn refused: finding "${f.id}" is decided (${f.decision}): it is not remedied further in this task${tail}.`
+      }
+      const tail = 'Record its decision: isolate what it affects, defer it, or escalate to the user; more attempts are not started without the user.'
+      if ((f.remedied ?? 0) >= findingRemedyLimit(d.mode, scale, f.grants)) {
+        return `Spawn refused: finding "${f.id}" has had ${f.remedied ?? 0} remediation attempt(s) (${d.mode} budget). ${tail}`
+      }
+      if (d.used.remediation >= lim('remediation')) {
+        return `Spawn refused: task "${t}" has used its ${d.used.remediation} remediation attempt(s) (${d.mode} budget). ${tail}`
+      }
+    }
+  }
+  if ((u.check === 'integration' || u.check === 'full') && !exempt && d.used.expensive >= lim('expensive')) {
+    return `Spawn refused: task "${t}" has used its ${d.used.expensive} expensive run(s) (${d.mode} budget). Decide: deliver with what is validated, defer the check, isolate, or escalate; after the user answers, send delivery renew expensive.`
+  }
+  if (u.onPath && board.units.some(x => x.dependsOn.includes(u.id)) && !exempt && d.used.blocking >= lim('blocking')) {
+    return `Spawn refused: task "${t}" has used its ${d.used.blocking} blocking operation(s) (${d.mode} budget). Let the units that wait on "${u.id}" go ahead without it (drop it from their dependsOn), or escalate; after the user answers, send delivery renew blocking.`
+  }
+  return null
 }
 
 // ---- update-time rules (U1-U8) and finding settlement (pure) ----
@@ -1763,7 +2149,7 @@ function nestedCheck(board: Board, req: SpawnRequest): string | null {
 export function updateRefusal(board: Board, update: BoardUpdate): string | null {
   const mark = update.mark
   const patches = update.findings
-  if (mark === undefined && patches === undefined && update.units === undefined) return null
+  if (mark === undefined && patches === undefined && update.units === undefined && update.delivery === undefined && update.phase === undefined && update.close !== true) return null
   const taskId = given(update.taskId) ? update.taskId : (board.taskId ?? nextTaskId(board))
   const slot = slotOf(board, taskId)
   const unitsBefore = slot?.units ?? []
@@ -1810,6 +2196,97 @@ export function updateRefusal(board: Board, update: BoardUpdate): string | null 
       return `unit "${u.id}": its budget was already raised once after it started; record what it found (its finding unresolved, if it has one) or ask the user to extend it`
     }
   }
+  return deliveryUpdateRefusal(board, update, taskId, slot, unitsAfter, findingsBefore)
+}
+
+/** U9-U17 (with U11b, U11c): the update rules of a task with `delivery`. */
+function deliveryUpdateRefusal(
+  board: Board,
+  update: BoardUpdate,
+  taskId: string,
+  slot: TaskSlot | null,
+  unitsAfter: readonly Unit[],
+  findingsBefore: readonly Finding[],
+): string | null {
+  const d = slot?.delivery
+  if (!d && update.delivery === undefined) return null
+  // the close is judged on the task as it stands after the other fields (a closed slot loses its agents' task link)
+  const after = applyBoardUpdate(board, { ...update, close: undefined }, 0)
+  const afterSlot = slotOf(after, taskId)
+  const dAfter = afterSlot?.delivery
+  if (!dAfter) return null
+  const findingsAfter = afterSlot?.findings ?? []
+  const userSince = (at: number): boolean => board.userTurnAt !== undefined && board.userTurnAt > at
+  // U9: a unit others wait on is expensive and says why it is on the path
+  for (const u of unitsAfter) {
+    const waiting = unitsAfter.filter(x => x.dependsOn.includes(u.id)).map(x => x.id)
+    if (waiting.length === 0 || u.onPath) continue
+    const what = u.check === 'integration' || u.check === 'full' ? `a ${u.check} check` : u.kind === 'review' ? 'a review' : (u.resource?.length ?? 0) > 0 ? `holding ${u.resource!.join(', ')}` : null
+    if (what !== null) return `unit "${u.id}": units ${waiting.join(', ')} wait on it and it is ${what}: give it onPath ({why, alternative}) or let them go ahead without it`
+  }
+  // U10: the mode changes after work has started only after a user turn
+  const newMode = update.delivery?.mode
+  if (d && newMode !== undefined && newMode !== d.mode && slot?.phase != null && PAST_EXECUTING.includes(slot.phase) && !userSince(d.modeAt)) {
+    return `field "delivery": task "${taskId}" is in ${d.mode} mode; after work has started it changes only when the user has answered since: tell the user what ${newMode} changes and send it after their answer`
+  }
+  const phaseAfter = afterSlot?.phase ?? null
+  const report = deliveryReport(after, taskId)
+  const short = !atLeast(report.state, report.required)
+  if (update.phase === 'done') {
+    // U11b
+    const hard = findingsAfter.find(f => f.class === 'blocking' && (f.state === 'open' || f.state === 'unresolved') && (f.cause === undefined || f.cause === 'introduced'))
+    if (hard) return `phase "done": finding "${hard.id}" is a blocking correctness issue (${hard.state}); it is resolved, or the task stays open (close it instead if it is abandoned)`
+    // U11
+    const excused = d?.shortfall !== undefined && userSince(d.shortfall.at)
+    if (short && !excused) {
+      return `phase "done": task "${taskId}" is ${report.state} and ${dAfter.mode} mode needs ${report.required} (missing: ${report.missing.join(', ')}). Finish what is missing, or send delivery shortfall with the reason and set done after the user has answered`
+    }
+  }
+  // U11c (B2): closing below the mode's state needs a recorded shortfall
+  if (update.close === true && short && phaseAfter !== 'done' && dAfter.shortfall === undefined) {
+    return `close: task "${taskId}" is ${report.state} and ${dAfter.mode} mode needs ${report.required}: send delivery shortfall with the reason in this update to close it below that`
+  }
+  const renew = update.delivery?.renew
+  if (renew !== undefined && d) {
+    if (d.exhausted[renew] === undefined) return `field "delivery": renew ${renew}: that budget is not spent`
+    if (!userSince(d.exhausted[renew]!)) return `field "delivery": renew ${renew}: the user has not answered since the budget was spent; tell the user and ask`
+  }
+  for (const p of update.findings ?? []) {
+    const f = findingsBefore.find(x => x.id === p.id)
+    if (p.state === 'open' && f?.state === 'unresolved' && !userSince(f.closedAt ?? 0)) {
+      return `finding "${p.id}": it was settled unresolved; it reopens only after the user has answered since (work does not renew its budget)`
+    }
+  }
+  for (const u of unitsAfter) {
+    if (u.remedies !== undefined && !findingsAfter.some(f => f.id === u.remedies)) {
+      return `unit "${u.id}": remedies "${u.remedies}" is not a finding of task "${taskId}"; record it in findings first`
+    }
+    if (u.justify?.finding !== undefined && !findingsAfter.some(f => f.id === u.justify!.finding)) {
+      return `unit "${u.id}": justify.finding "${u.justify.finding}" is not a finding of task "${taskId}"; record it in findings first`
+    }
+  }
+  for (const u of unitsAfter) {
+    if (u.remedies === undefined) continue
+    const f = findingsAfter.find(x => x.id === u.remedies)
+    if (f && f.cause === undefined) {
+      return `unit "${u.id}": finding "${f.id}" has no cause; classify it (introduced, pre-existing, environmental, infra, test-assumption or out-of-scope) before remedying it`
+    }
+  }
+  for (const p of update.findings ?? []) {
+    const f = findingsBefore.find(x => x.id === p.id)
+    if (f && f.class === 'blocking' && (f.cause === undefined || f.cause === 'introduced') && p.class !== undefined && p.class !== 'blocking' && !userSince(f.at)) {
+      return `finding "${p.id}": a blocking finding leaves blocking by being resolved; it is reclassified only after the user has answered since it was recorded`
+    }
+  }
+  for (const p of update.findings ?? []) {
+    if (p.decision !== 'isolate' && p.decision !== 'defer') continue
+    const before = findingsBefore.find(x => x.id === p.id)
+    const cur = findingsAfter.find(x => x.id === p.id)
+    const cause = before ? before.cause : p.cause
+    if (cur?.class === 'blocking' && (cause === undefined || cause === 'introduced')) {
+      return `finding "${p.id}": a blocking defect the change introduced is fixed, not ${p.decision === 'isolate' ? 'isolated' : 'deferred'}; escalate it if it cannot be fixed`
+    }
+  }
   return null
 }
 
@@ -1838,7 +2315,7 @@ export function settleFindings(
         if (u.verdict === 'rejected' || u.declared === 'failed' || budgetHit(board, key, u, now, false) !== null) {
           settled.push({ taskId, findingId: f.id, unitId: u.id })
           changed = true
-          return { ...f, state: 'unresolved' as const, settledBy: [...(f.settledBy ?? []), u.id] }
+          return { ...f, state: 'unresolved' as const, settledBy: [...(f.settledBy ?? []), u.id], ...(deliveryOf(board, taskId) ? { closedAt: now } : {}) }
         }
       }
       return f
