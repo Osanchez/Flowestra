@@ -169,7 +169,7 @@ describe('parseBoardUpdate: units', () => {
   })
   test('refuses an unknown field on a unit, naming unit and field', () => {
     expect(refused({ units: [unit('a', { owner: 'me' })] })).toBe(
-      'unit "a" (units[0]): unknown field "owner"; allowed fields are id, label, wave, dependsOn, declared, tier, kind, audit, verdict, spec, context, check, resource, budget, investigate, delegate, proves, onPath, remedies, justify',
+      'unit "a" (units[0]): unknown field "owner"; allowed fields are id, label, wave, dependsOn, declared, tier, kind, audit, verdict, spec, context, check, resource, budget, investigate, delegate, proves, onPath, remedies, justify, ran',
     )
   })
   test('refuses token counts on a unit', () => {
@@ -544,7 +544,7 @@ describe('answers', () => {
     const items = units?.items as { additionalProperties: unknown; required: unknown; properties: Record<string, Record<string, unknown>> }
     expect(items.additionalProperties).toBe(false)
     expect(items.required).toEqual(['id', 'label', 'wave'])
-    expect(Object.keys(items.properties)).toEqual(['id', 'label', 'wave', 'dependsOn', 'declared', 'tier', 'kind', 'audit', 'verdict', 'spec', 'context', 'check', 'proves', 'onPath', 'remedies', 'justify', 'resource', 'budget', 'investigate', 'delegate'])
+    expect(Object.keys(items.properties)).toEqual(['id', 'label', 'wave', 'dependsOn', 'declared', 'tier', 'kind', 'audit', 'verdict', 'spec', 'context', 'check', 'ran', 'proves', 'onPath', 'remedies', 'justify', 'resource', 'budget', 'investigate', 'delegate'])
     expect(items.properties.tier?.enum).toEqual(['opus', 'sonnet', 'haiku', null])
     expect(items.properties.tier?.type).toEqual(['string', 'null'])
     expect(items.properties.kind?.enum).toEqual([
@@ -571,7 +571,7 @@ describe('answers', () => {
   })
   test('the description has the task lines and context', () => {
     expect(BOARD_TOOL_DESCRIPTION).toContain('- taskId: the task (workstream) this update is about: a short fixed id (2 to 32 characters, a-z, 0-9 and "-").')
-    expect(BOARD_TOOL_DESCRIPTION).toContain('switch before you spawn for another one.')
+    expect(BOARD_TOOL_DESCRIPTION).toContain('switch first for another.')
     expect(BOARD_TOOL_DESCRIPTION).toContain('Never call it alone')
     expect(BOARD_TOOL_DESCRIPTION).toContain('a unit may be declared in the response that spawns it')
     expect(BOARD_TOOL_DESCRIPTION).not.toContain('before you start each wave')
@@ -960,7 +960,7 @@ describe('0.18.0: findings and mark', () => {
     for (const key of ['check', 'resource', 'budget', 'investigate', 'delegate']) expect('description' in (unitProps[key] ?? {})).toBe(false)
     expect('description' in (props.findings ?? {})).toBe(false)
     expect('description' in (props.mark ?? {})).toBe(false)
-    expect(BOARD_TOOL_DESCRIPTION).toContain(' Optional on any unit: check (targeted, integration or full: it validates) and resource (exclusive resources it holds while running); with a tier: budget ({minutes, attempts, tokens}), investigate ({finding, question, value, stopWhen, criterion}: needs budget minutes and attempts) and delegate ({workers, depth}, sonnet or opus: lets its worker start nested workers, off without it). With check: proves (build, critical, regression or release: what its accepted result shows). A check, review or resource-holding unit that others depend on needs onPath ({why, alternative}: what waits on it and why nothing existing serves). remedies: the finding id a unit fixes; justify ({finding, reason}): why a review past its budget is needed. A writing unit can carry check and proves itself (the light path).\n- findings: findings of the task to record or change, matched by id: class (blocking, correction, relevant, deferred or unverified), note, blocks (blocking only: the unit ids it holds), state (open, resolved or unresolved; default open), cause (introduced, pre-existing, environmental, infra, test-assumption or out-of-scope) and decision (isolate, defer or escalate).\n- mark: {unit id: accepted or rejected, or for your own unit pending, done or failed}: sets verdicts and states without resending units.\n- delivery: the task\'s mode (experimental, standard or production), run (how to launch it, flags included), limits (what is left unvalidated), shortfall (why it ends below its mode\'s state) and renew (a spent budget, after the user answered). Its state is derived from accepted checks: never sent.\n')
+    expect(BOARD_TOOL_DESCRIPTION).toContain(' Optional on any unit: check (targeted, integration or full: it validates) and resource (exclusive resources it holds while running); with a tier: budget ({minutes, attempts, tokens}), investigate ({finding, question, value, stopWhen, criterion}: needs budget minutes and attempts) and delegate ({workers, depth}, sonnet or opus: lets its worker start nested workers, off without it). With check: proves (build, critical, regression or release: what its accepted result shows). A check, review or resource-holding unit that others depend on needs onPath ({why, alternative}: what waits on it and why nothing existing serves). remedies: the finding id a unit fixes; justify ({finding, reason}): why a review past its budget is needed. A writing unit can carry check and proves itself (the light path). ran: for your own check unit, the exact command you ran (verifies it).\n- findings: findings of the task to record or change, matched by id: class (blocking, correction, relevant, deferred or unverified), note, blocks (blocking only: the unit ids it holds), state (open, resolved or unresolved; default open), cause (introduced, pre-existing, environmental, infra, test-assumption or out-of-scope) and decision (isolate, defer or escalate).\n- mark: {unit id: accepted or rejected, or for your own unit pending, done or failed}: sets verdicts and states without resending units.\n- delivery: the task\'s mode (experimental, standard or production), run (how to launch it, flags included), limits (what is left unvalidated), shortfall (why it ends below its mode\'s state) and renew (a spent budget, after the user answered). Its state is derived from accepted checks: never sent.\n')
   })
 })
 
@@ -1093,5 +1093,33 @@ describe('0.19.0: delivery', () => {
     const out = withFlowestraSections([], 'off', '', 'normal', 'standard')
     expect(out.find(x => x.id === 'flowestra:discipline')).toEqual((disciplineSection as any)('normal', 'standard'))
     expect(withFlowestraSections([], 'off', '', 'normal')).toEqual(withFlowestraSections([], 'off', '', 'normal', undefined))
+  })
+})
+
+describe('0.19.1: unit field ran', () => {
+  const at = 'unit "s" (units[0]): '
+  const BAD = (got: string) => `${at}field "ran" must be the command the check ran (1 to 400 characters), got ${got}`
+  const ONLY = `${at}field "ran" is only for a unit without a tier that has check`
+  const sonnet = (extra: Record<string, unknown> = {}) => tiered('s', { tier: 'sonnet', kind: 'implement', audit: auditFor('sonnet'), ...extra })
+
+  test('a no-tier unit with check keeps ran, trimmed; without ran nothing is added', () => {
+    expect(accepted({ units: [unit('s', { check: 'targeted', ran: '  make test  ' })] }).units![0]!.ran).toBe('make test')
+    expect(accepted({ units: [unit('s', { check: 'targeted' })] }).units![0]).not.toHaveProperty('ran')
+    expect(accepted({ units: [unit('s', { check: 'targeted', ran: null })] }).units![0]).not.toHaveProperty('ran')
+  })
+
+  test('refusal texts, verbatim', () => {
+    expect(refused({ units: [unit('s', { check: 'full', ran: '   ' })] })).toBe(BAD('"   "'))
+    expect(refused({ units: [unit('s', { check: 'full', ran: 5 })] })).toBe(BAD('5'))
+    expect(refused({ units: [unit('s', { check: 'full', ran: 'x'.repeat(401) })] })).toBe(BAD(JSON.stringify('x'.repeat(401))))
+    expect(accepted({ units: [unit('s', { check: 'full', ran: 'x'.repeat(400) })] }).units![0]!.ran).toHaveLength(400)
+    expect(refused({ units: [unit('s', { ran: 'make test' })] })).toBe(ONLY)
+    expect(refused({ units: [sonnet({ check: 'full', ran: 'make test' })] })).toBe(ONLY)
+    expect(refused({ units: [sonnet({ ran: 'make test' })] })).toBe(ONLY)
+  })
+
+  test('the schema has ran with maxLength 400 and no description', () => {
+    const props = (BOARD_TOOL_SCHEMA as any).properties.units.items.properties
+    expect(props.ran).toEqual({ type: 'string', maxLength: 400 })
   })
 })

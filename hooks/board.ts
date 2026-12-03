@@ -82,7 +82,7 @@ export const REPO_MAX_CHARS = 500
 const TASK_ID_PATTERN = /^[a-z0-9][a-z0-9-]{1,31}$/
 
 const UPDATE_FIELDS = ['task', 'taskId', 'repo', 'close', 'phase', 'wave', 'units', 'findings', 'mark', 'delivery'] as const
-const UNIT_FIELDS = ['id', 'label', 'wave', 'dependsOn', 'declared', 'tier', 'kind', 'audit', 'verdict', 'spec', 'context', 'check', 'resource', 'budget', 'investigate', 'delegate', 'proves', 'onPath', 'remedies', 'justify'] as const
+const UNIT_FIELDS = ['id', 'label', 'wave', 'dependsOn', 'declared', 'tier', 'kind', 'audit', 'verdict', 'spec', 'context', 'check', 'resource', 'budget', 'investigate', 'delegate', 'proves', 'onPath', 'remedies', 'justify', 'ran'] as const
 const CHECK_SCOPES: readonly CheckScope[] = ['targeted', 'integration', 'full']
 const FINDING_CLASSES: readonly FindingClass[] = ['blocking', 'correction', 'relevant', 'deferred', 'unverified']
 const FINDING_STATES: readonly FindingState[] = ['open', 'resolved', 'unresolved']
@@ -201,6 +201,15 @@ function parseUnitExtras(raw: Record<string, unknown>, where: string, tier: Tier
       names.push(name)
     }
     fields.resource = names
+  }
+
+  if (given(raw.ran)) {
+    const v = raw.ran
+    if (typeof v !== 'string' || v.trim().length < 1 || v.trim().length > 400) {
+      return { ok: false, reason: `${where}field "ran" must be the command the check ran (1 to 400 characters), got ${describeValue(v)}` }
+    }
+    if (tier !== null || fields.check === undefined) return { ok: false, reason: `${where}field "ran" is only for a unit without a tier that has check` }
+    fields.ran = v.trim()
   }
 
   if (tier === null) return { ok: true, fields }
@@ -797,20 +806,20 @@ export function toolArguments(e: Record<string, unknown>): Record<string, unknow
 // ---------------------------------------------------------------------------
 
 export const BOARD_TOOL_DESCRIPTION = [
-  'Updates the Agent Board, the live pane beside the chat that shows you (the orchestrator) and your worker agents.',
-  'Never call it alone: send it in the same response as your next action (a unit may be declared in the response that spawns it), with only the fields that changed; every field is optional, but give at least one.',
+  'Updates the Agent Board, the live pane beside the chat showing you (the orchestrator) and your workers.',
+  'Never call it alone: send it in the same response as your next action (declare a unit in the response that spawns it), with only the fields that changed; every field is optional, but give at least one.',
   'Fields:',
   `- task: one-line summary of the whole task, at most ${TASK_MAX_CHARS} characters.`,
-  '- taskId: the task (workstream) this update is about: a short fixed id (2 to 32 characters, a-z, 0-9 and "-"). An id that is not open opens a task (give its task line and, when it is not this session\'s folder, its repo); an open id switches to it; with no taskId the update goes to the active task. Units, phase and wave belong to their task, and a worker is always spawned under the active task: switch before you spawn for another one.',
+  '- taskId: the task (workstream) this update is about: a short fixed id (2 to 32 characters, a-z, 0-9 and "-"). An id that is not open opens a task (give its task line and, when it is not this session\'s folder, its repo); an open id switches to it; with no taskId the update goes to the active task. Units, phase and wave belong to their task, and workers spawn under the active task: switch first for another.',
   '- repo: the absolute path of the repository or folder the task works in (default: this session\'s).',
   '- close: true closes the active task.',
   `- phase: one of ${PHASES.join(', ')}.`,
   '- wave: the wave of workers now running or about to start, an integer from 1.',
-  '- units: the FULL list of work units (it replaces the previous list). Each unit: id (unique; give the Agent call that carries it out a `name` equal to this id, or, where the Agent tool takes no name, a description equal to the unit\'s label), label (1 to 4 words), wave (integer from 1), dependsOn (ids of units in this same list that must finish first; never the unit itself, no cycles; default []), declared (pending, done or failed: only for a unit you carry out yourself, which has no tier), and for a unit a worker carries out: tier (opus, sonnet or haiku: what the Model Routing Policy\'s §1 selected), kind (the task type; haiku: locate, extract or inventory; sonnet: those and execute, edit, implement, tests, fix, explore, summarize, review or docs; opus: any of those, design or debug), audit (the policy §9 line "<task> | <tier> | <§1 step and conditions that selected it> | <what catches an error>", its tier part naming the unit\'s tier), verdict (optional: accepted or rejected, sent once you have checked its output, policy §7), spec (optional: the path of the approved spec the unit builds from) and context (optional: up to 8 things the worker is given, each an absolute path, optionally with "#heading", or "<task-id>:<unit-id>" for that unit\'s newest journal entry; their text is placed in the worker\'s brief). Optional on any unit: check (targeted, integration or full: it validates) and resource (exclusive resources it holds while running); with a tier: budget ({minutes, attempts, tokens}), investigate ({finding, question, value, stopWhen, criterion}: needs budget minutes and attempts) and delegate ({workers, depth}, sonnet or opus: lets its worker start nested workers, off without it). With check: proves (build, critical, regression or release: what its accepted result shows). A check, review or resource-holding unit that others depend on needs onPath ({why, alternative}: what waits on it and why nothing existing serves). remedies: the finding id a unit fixes; justify ({finding, reason}): why a review past its budget is needed. A writing unit can carry check and proves itself (the light path).',
+  '- units: the FULL list of work units (it replaces the previous list). Each unit: id (unique; give the Agent call that carries it out a `name` equal to this id, or, where the Agent tool takes no name, a description equal to the unit\'s label), label (1 to 4 words), wave (integer from 1), dependsOn (ids in this list that must finish first; never itself, no cycles; default []), declared (pending, done or failed: only for a unit you carry out yourself, which has no tier), and for a unit a worker carries out: tier (opus, sonnet or haiku: what the Model Routing Policy\'s §1 selected), kind (the task type; haiku: locate, extract or inventory; sonnet: those and execute, edit, implement, tests, fix, explore, summarize, review or docs; opus: any of those, design or debug), audit (the policy §9 line "<task> | <tier> | <§1 step and conditions that selected it> | <what catches an error>", its tier part naming the unit\'s tier), verdict (optional: accepted or rejected, sent once you checked its output, policy §7), spec (optional: the path of the approved spec the unit builds from) and context (optional: up to 8 things the worker is given, each an absolute path, optionally with "#heading", or "<task-id>:<unit-id>" for that unit\'s newest journal entry; their text goes in the worker\'s brief). Optional on any unit: check (targeted, integration or full: it validates) and resource (exclusive resources it holds while running); with a tier: budget ({minutes, attempts, tokens}), investigate ({finding, question, value, stopWhen, criterion}: needs budget minutes and attempts) and delegate ({workers, depth}, sonnet or opus: lets its worker start nested workers, off without it). With check: proves (build, critical, regression or release: what its accepted result shows). A check, review or resource-holding unit that others depend on needs onPath ({why, alternative}: what waits on it and why nothing existing serves). remedies: the finding id a unit fixes; justify ({finding, reason}): why a review past its budget is needed. A writing unit can carry check and proves itself (the light path). ran: for your own check unit, the exact command you ran (verifies it).',
   '- findings: findings of the task to record or change, matched by id: class (blocking, correction, relevant, deferred or unverified), note, blocks (blocking only: the unit ids it holds), state (open, resolved or unresolved; default open), cause (introduced, pre-existing, environmental, infra, test-assumption or out-of-scope) and decision (isolate, defer or escalate).',
   '- mark: {unit id: accepted or rejected, or for your own unit pending, done or failed}: sets verdicts and states without resending units.',
   '- delivery: the task\'s mode (experimental, standard or production), run (how to launch it, flags included), limits (what is left unvalidated), shortfall (why it ends below its mode\'s state) and renew (a spent budget, after the user answered). Its state is derived from accepted checks: never sent.',
-  'A unit a worker carries out with no tier, no kind or no complete audit line is refused; a unit you carry out yourself has no tier and takes declared instead. A unit that uses another unit\'s results names it in its dependsOn.',
+  'A unit a worker carries out with no tier, no kind or no complete audit line is refused; a unit you carry out yourself has no tier and takes declared instead. A unit using another\'s results names it in dependsOn.',
   'Running, blocked, done and token counts are measured by the board: never send them or any other field.',
   'Invalid input is refused with the reason and the board keeps its previous value.',
 ].join('\n')
@@ -897,6 +906,7 @@ export const BOARD_TOOL_SCHEMA: Record<string, unknown> = {
             items: { type: 'string', minLength: 1, maxLength: CONTEXT_ITEM_MAX_CHARS },
           },
           check: { type: ['string', 'null'], enum: [...CHECK_SCOPES, null] },
+          ran: { type: 'string', maxLength: 400 },
           proves: { type: 'array', minItems: 1, maxItems: 4, uniqueItems: true, items: { type: 'string', enum: [...PROOFS] } },
           onPath: {
             type: 'object',

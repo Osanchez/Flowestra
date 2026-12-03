@@ -78,6 +78,7 @@ export type Unit = {
   // 0.19.0: present only when the call gave them
   proves?: Proof[]           // with check only
   onPath?: OnPath
+  ran?: string               // 0.19.1: no-tier unit with check only; the exact command the orchestrator ran
   remedies?: string          // a finding id; tier units only
   justify?: Justify          // tier units only
 }
@@ -115,6 +116,7 @@ export type Delivery = {
   grants: Partial<Record<BudgetName, number>>      // renewals granted after user turns
   exhausted: Partial<Record<BudgetName, number>>   // epoch ms the budget was spent; cleared by renew
   writes: number                                   // source writes attributed to this task
+  verified?: Record<string, number>                // 0.19.1: unit id -> `writes` when its `ran` command was verified
   ends?: Record<string, number>                    // unit id -> `writes` when that unit ended (proof freshness; persisted)
 }
 export type UnitRun = { firstAt: number; attempts: number; raises: number; writesEnd?: number }      // attempts: fresh spawns and resumes (not nested children); raises: budget increases after firstAt
@@ -230,8 +232,11 @@ export type FlowProps = {
 // What the flow module posts (ui.message) when a worker card is pressed.
 export type RowPost = { select: string }
 
+// 0.19.1: the guard ledger as kept in session state.
+export type SavedLedger = { entries: [string, unknown][]; writes: number; sourceWrites: number; seq: number; auditCount: number; auditCapped: boolean }
+
 declare module 'claude-code' {
   interface PluginState {
-    'flowestra': { board: Shaped<Board>; live: Shaped<Live>; detail: Shaped<Detail>; ui: Shaped<Ui>; log: Shaped<Log>; gate: Shaped<GateHealth> }
+    'flowestra': { board: Shaped<Board>; live: Shaped<Live>; detail: Shaped<Detail>; ui: Shaped<Ui>; log: Shaped<Log>; gate: Shaped<GateHealth>; guard: Shaped<SavedLedger> }
   }
 }
