@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import type { AgentBox, Board, LogEntry, TaskSlot, Unit } from '../types'
+import type { AgentBox, Board, Delivery, Finding, LogEntry, TaskSlot, Unit } from '../types'
 import { LOG_MAX, LOG_SHAPE, emptyLog, logDiff, logPush } from './log'
 import { MAIN_ID, emptyBoard } from './state'
 
@@ -653,4 +653,41 @@ test('logDiff: the objective changed after approval follows O1 (the task line mo
   expect(auditTexts(at('B', 'A'), at('A', 'A'))).toEqual([])
   expect(auditTexts(at('A'), at('A', 'A'))).toEqual([])
   expect(auditTexts(at('A'), at('B'))).toEqual([])
+})
+
+const audit = (text: string): LogEntry => ({ at: AT, kind: 'audit', who: 'lead', text })
+const dv = (over: Partial<Delivery> = {}): Delivery => ({
+  mode: 'experimental', modeAt: 1, state: 'none', stateAt: 1,
+  used: { investigations: 0, reviews: 0, remediation: 0, expensive: 0, blocking: 0, nested: 0 }, grants: {}, exhausted: {}, writes: 0, ...over,
+})
+
+test('logDiff: the delivery state change reads from to', () => {
+  expect(logDiff(boardOf([], { delivery: dv() }), boardOf([], { delivery: dv({ state: 'buildable' }) }), AT)).toEqual([audit('delivery: none → buildable')])
+  expect(logDiff(boardOf([], { delivery: dv() }), boardOf([], { delivery: dv() }), AT)).toEqual([])
+  expect(logDiff(boardOf([]), boardOf([], { delivery: dv() }), AT)).toEqual([])
+})
+
+test('logDiff: a mode change', () => {
+  expect(logDiff(boardOf([], { delivery: dv() }), boardOf([], { delivery: dv({ mode: 'standard' }) }), AT)).toEqual([audit('mode experimental → standard')])
+})
+
+test('logDiff: a budget spent and a budget renewed', () => {
+  const spent = dv({ exhausted: { expensive: 5 } })
+  expect(logDiff(boardOf([], { delivery: dv() }), boardOf([], { delivery: spent }), AT)).toEqual([audit('budget expensive spent')])
+  expect(logDiff(boardOf([], { delivery: spent }), boardOf([], { delivery: dv({ grants: { expensive: 1 } }) }), AT)).toEqual([audit('budget expensive renewed')])
+})
+
+test('logDiff: a finding decision', () => {
+  const f: Finding = { id: 'f1', class: 'blocking', note: 'n', blocks: [], state: 'open', at: 1 }
+  expect(logDiff(boardOf([], { findings: [f] }), boardOf([], { findings: [{ ...f, decision: 'isolate' }] }), AT)).toEqual([audit('finding f1: isolate')])
+  expect(logDiff(boardOf([], { findings: [{ ...f, decision: 'isolate' }] }), boardOf([], { findings: [{ ...f, decision: 'isolate' }] }), AT)).toEqual([])
+})
+
+test('logDiff: a delivery task closed below its required state is audited with the reason; closed at the required state is not', () => {
+  const below = slot('a-one', { status: 'closed', delivery: dv({ state: 'buildable', shortfall: { reason: 'out of time', at: 2 } }) })
+  expect(logDiff(boardOf([], { taskId: 'a-one' }), boardOf([], { closed: [below] }), AT)).toEqual([
+    taskEntry('task a-one closed'), audit('task a-one closed at buildable: out of time'),
+  ])
+  const ok = slot('a-one', { status: 'closed', delivery: dv({ state: 'safe-to-run' }) })
+  expect(logDiff(boardOf([], { taskId: 'a-one' }), boardOf([], { closed: [ok] }), AT)).toEqual([taskEntry('task a-one closed')])
 })

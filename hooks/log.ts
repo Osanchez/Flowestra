@@ -12,6 +12,7 @@
 
 import type { AgentBox, Board, BoxStatus, Log, LogEntry, Tier } from '../types'
 import { ungatedDetail } from './gate'
+import { BUDGET_NAMES, atLeast, requiredState } from './delivery'
 import { MAIN_ID, auditIssue, barred, fedUnits, formatDuration, isPlaceholder, prettyModel, runTier, ungatedOf, unitOf, withdrawn } from './state'
 
 // Change the tag when Log's fields change (see BOARD_SHAPE in state.ts).
@@ -150,7 +151,12 @@ export function logDiff(before: Board, after: Board, at: number): LogEntry[] {
   const switched = before.taskId !== after.taskId
   const wasClosed = new Set((before.closed ?? []).map(t => t.taskId))
   for (const t of after.closed ?? []) {
-    if (!wasClosed.has(t.taskId)) out.push({ at, kind: 'phase', who: 'lead', text: `task ${t.taskId} closed` })
+    if (wasClosed.has(t.taskId)) continue
+    out.push({ at, kind: 'phase', who: 'lead', text: `task ${t.taskId} closed` })
+    const d = t.delivery
+    if (d !== undefined && !atLeast(d.state, requiredState(d.mode))) {
+      out.push({ at, kind: 'audit', who: 'lead', text: `task ${t.taskId} closed at ${d.state}: ${d.shortfall?.reason ?? '-'}` })
+    }
   }
   if (after.taskId !== null && switched) {
     const id = after.taskId
@@ -206,6 +212,22 @@ export function logDiff(before: Board, after: Board, at: number): LogEntry[] {
       const prev = was.get(f.id)
       if (prev === undefined) out.push({ at, kind: 'audit', who: 'lead', text: `finding ${f.id}: ${f.class}` })
       else if (prev.state !== f.state) out.push({ at, kind: 'audit', who: 'lead', text: `finding ${f.id} ${f.state}` })
+      if (f.decision !== undefined && f.decision !== prev?.decision) {
+        out.push({ at, kind: 'audit', who: 'lead', text: `finding ${f.id}: ${f.decision}` })
+      }
+    }
+    const bd = before.delivery
+    const ad = after.delivery
+    if (ad !== undefined) {
+      const from = bd?.state ?? 'none'
+      if (from !== ad.state) out.push({ at, kind: 'audit', who: 'lead', text: `delivery: ${from} → ${ad.state}` })
+      if (bd !== undefined && bd.mode !== ad.mode) out.push({ at, kind: 'audit', who: 'lead', text: `mode ${bd.mode} → ${ad.mode}` })
+      for (const n of BUDGET_NAMES) {
+        const was = bd?.exhausted?.[n]
+        const is = ad.exhausted?.[n]
+        if (was === undefined && is !== undefined) out.push({ at, kind: 'audit', who: 'lead', text: `budget ${n} spent` })
+        else if (was !== undefined && is === undefined) out.push({ at, kind: 'audit', who: 'lead', text: `budget ${n} renewed` })
+      }
     }
     const obj = after.objective
     if (before.task !== after.task && typeof obj === 'string' && obj !== '' && after.task !== obj) {
