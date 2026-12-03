@@ -30,6 +30,7 @@ Results from the 0.17.0 benchmark (Opus 5.5 lead, 3 runs per cell, medians again
 - **An approval gate.** In the `full` workflow nothing is built before you approve a written design, and approved designs are kept in `.flowestra/decisions.md`.
 - **A work journal.** Every brief, result and verdict is written to disk as plain files, with small indexes.
 - **Execution discipline.** Findings are triaged instead of chased, units can carry budgets, delegation briefs have required sections, nested workers are off unless a unit allows them, failing MCP calls are classified and not retried blindly, and reports stay concise.
+- **Delivery modes.** A code-changing task is done when it is built, its critical checks passed and its run instructions and limits are recorded (`experimental`), or when it is also validated (`standard`) or release-ready (`production`). The state is derived from accepted checks, and expensive runs, reviews and remediation have budgets that renew only after you answer.
 - **Model switches in /config.** Turn a tier's model off and its work cascades to the next model that is on.
 
 ## Install
@@ -77,6 +78,8 @@ Open `/config`. A change applies from the next session.
 | Journal content | `full`, `capped`, `index` | `full` |
 | Communication | `concise`, `normal`, `verbose` | `concise` |
 | Nested worker depth | `1`, `2`, `3` | `1` |
+| Delivery mode | `experimental`, `standard`, `production` | `experimental` |
+| Delivery budgets | `tight`, `default`, `generous` | `default` |
 
 Details are in [Setting it up in your repository](docs/GUIDE.md#setting-it-up-in-your-repository).
 

@@ -43,7 +43,7 @@ Measured on 18 fresh sessions (Flowestra 0.17.0, Opus 5.5 lead, 3 runs per cell,
 | Three repositories, one shared contract | 1.81M tokens | 2.00M tokens | +10% (within spread) | −5% | −17% |
 | Fixed cost per request | | | +9k tokens, mostly cached | | |
 
-Delegation happens on its own: in all 9 runs Sonnet workers wrote every change, no Opus worker ran, and the lead edited no project file. The Opus share fell on every task. Total tokens fell on the larger task and were about even on the other two. In dollars at list prices, which weigh Opus and Sonnet tokens by their price, the larger task cost 16% less, the three-repository task 5% less and the small one 4% more. Output was higher on every task, by 9–36%. The three-repository task finished 29% faster, because its units ran in parallel. The tests passed in every run, including a hidden 40-test acceptance suite on the multi-repo task. The sample is small (3 runs per cell). The current version is 0.18.0: 0.18.0 added execution discipline (findings, budgets, delegation contracts, nested control, MCP failure handling and concise reporting); 0.17.1 changed only the rule workers follow when a brief leaves a high-risk decision open, 0.17.2 only how the journal index is rebuilt, and 0.17.3 added a second Opus reader for units tests cannot vouch for. None of them, 0.18.0 included, was re-measured; no benchmark run hit the changed rule.
+Delegation happens on its own: in all 9 runs Sonnet workers wrote every change, no Opus worker ran, and the lead edited no project file. The Opus share fell on every task. Total tokens fell on the larger task and were about even on the other two. In dollars at list prices, which weigh Opus and Sonnet tokens by their price, the larger task cost 16% less, the three-repository task 5% less and the small one 4% more. Output was higher on every task, by 9–36%. The three-repository task finished 29% faster, because its units ran in parallel. The tests passed in every run, including a hidden 40-test acceptance suite on the multi-repo task. The sample is small (3 runs per cell). The current version is 0.19.0: 0.19.0 added delivery modes, derived completion states, task budgets and an expensive-run guard; 0.18.0 added execution discipline (findings, budgets, delegation contracts, nested control, MCP failure handling and concise reporting); 0.17.1 changed only the rule workers follow when a brief leaves a high-risk decision open, 0.17.2 only how the journal index is rebuilt, and 0.17.3 added a second Opus reader for units tests cannot vouch for. None of them, 0.19.0 included, was re-measured; no benchmark run hit the changed rule.
 
 **[Full benchmark: method, every run, benefits, limitations and when it's worth it →](BENCHMARK.md)**
 
@@ -226,6 +226,94 @@ Each unit has an `id`, a `label` of one to four words, a `wave` and optional `de
 | `delegate` | Lets a sonnet or opus unit start nested workers: how many, and how deep (up to the "Nested worker depth" setting) |
 
 A unit the orchestrator carries out itself has no tier and takes `declared` (pending, done or failed) instead.
+
+## Delivery modes (0.19.0)
+
+A task that changes code carries a delivery record: a mode, a derived state, budgets and the text of how to run the result. A task without one behaves as in 0.18.0. The record is attached when a task with a writing unit first reaches `executing`, or when an update sends `delivery`.
+
+**Modes.** The "Delivery mode" setting (`experimental` by default) is the mode a task starts with; the orchestrator may set a task's own mode with `delivery.mode`. After work has started, a mode change is refused unless you have answered since the mode was set. Experimental delivery is not approval to merge or release; the project's own rules for that still apply.
+
+**Completion states.** The state is never sent: it is derived from the task's units, findings and `run` and `limits` text. Each level needs all the levels before it.
+
+| State | What it needs |
+|---|---|
+| `none` | Nothing yet |
+| `implemented` | At least one unit; every unit that is not a check and not an investigation finished and accepted; no open blocking finding |
+| `buildable` | An accepted check unit that `proves` build |
+| `safe-to-run` | An accepted check proving critical; no open or unresolved blocking finding (an isolated one with a pre-existing, environmental, infra or out-of-scope cause does not count); `run` and `limits` given, `limits` naming every open correction and every isolated finding |
+| `validated` | An accepted regression check (integration or full); no open correction finding |
+| `production-ready` | Mode `production`; an accepted release check (full); an accepted review; no open relevant or unverified finding |
+
+A check counts only while it is fresh: a source write after it ran makes it stale. A check unit without a tier that the orchestrator marked done cannot be verified, and the record flags it as self-declared.
+
+| Mode | `phase: done` needs | Full check before implemented | Benchmarking before implemented | Budgets |
+|---|---|---|---|---|
+| `experimental` | safe-to-run | refused | held unless `Profile:` | smallest |
+| `standard` | validated | refused | held unless `Profile:` | middle |
+| `production` | production-ready | allowed | allowed | largest |
+
+**The light path.** The units that must be finished for `implemented` are every unit with a writing kind and every unit that is neither a check nor an investigation. A writing unit that also carries `check` and `proves` counts both as implementation and as proof, so one Sonnet unit "implement + tests" with `check: targeted` and `proves: ["build", "critical"]` can take a small task to safe-to-run on its own.
+
+**Budgets.** Per task, by mode (the setting "Delivery budgets" scales them: `tight` is half, `default` as listed, `generous` double, never below 1):
+
+| Budget | experimental | standard | production | Counted |
+|---|---:|---:|---:|---|
+| investigations | 2 | 4 | 6 | first start of an `investigate` unit |
+| reviews | 1 | 2 | 3 | first start of a review unit not proving critical |
+| remediation | 3 | 5 | 8 | first start of a unit with `remedies` |
+| remediation per finding | 2 | 2 | 3 | attempts on one finding |
+| expensive runs | 6 | 10 | 16 | integration or full checks not proving critical; expensive commands |
+| blocking operations | 2 | 4 | 6 | `onPath` units others wait on; `Blocking:` commands |
+| nested workers | 4 | 8 | 12 | nested workers under the task's units |
+
+A spent budget refuses the next such start with the choices: deliver, defer, isolate or escalate to you. It is renewed only with `delivery.renew` after you have answered; the orchestrator cannot raise its own limits. Checks that prove critical are exempt: critical correctness is never held back by a budget, and a budget never unlocks a state.
+
+**Closing.** In a delivery task, `close: true` while the state is below the mode's required state and the phase is not `done` is refused unless the task has `delivery.shortfall`, sent in the same update or earlier. No user turn is needed: closing is abandonment, and it is recorded in the journal and in the audit line `| delivery | <task> | closed at <state>: <reason>`. Setting `phase: done` below the required state needs a shortfall recorded before your last turn.
+
+**Guard holds.** The tool-call guard holds these commands, and each is released by a description that starts with a prefix and a reason:
+
+| Held | Released by |
+|---|---|
+| A command that clears reusable build output (clean, `--no-cache`, removing a cache or build folder) | `Invalidate:` |
+| Benchmarking or profiling before the task is implemented | `Profile:` |
+| An expensive build, suite, launch or profile run from the lead whose description does not say what it expects (the word "expect") | Say it, for example "Full suite, expect all pass" |
+| A build or suite already run in the same folder with no source change since, within four hours | `Rerun:` |
+| A foreground expensive command while units are ready to start | Run it in the background, or `Blocking:` and what waits on it |
+| A launch or profile run with no timeout and not in the background | Give it a timeout |
+
+A full check unit started from the lead while other units are ready runs in the background, and the lead is told when it ends. After a compaction the lead is handed the delivery state, so it does not lose it.
+
+**New `AgentBoard` fields.**
+
+| Field | Meaning |
+|---|---|
+| `proves` (unit) | With `check`: one to four of build, critical, regression or release: what the accepted result shows |
+| `onPath` (unit) | `{why, alternative}`: what waits on an expensive unit and why nothing existing serves. A check, review or resource-holding unit that others depend on needs it |
+| `remedies` (unit) | The finding id the unit fixes. Tier units only |
+| `justify` (unit) | `{reason, finding}`: why a review past its budget, or a check whose proof is already held, is needed. Tier units only |
+| `cause` (finding) | introduced, pre-existing, environmental, infra, test-assumption or out-of-scope. A finding the change introduced is fixed, not isolated or deferred |
+| `decision` (finding) | isolate, defer or escalate. A decided finding is not remedied further; an escalated one waits for your answer |
+| `delivery` | `{mode, run, limits, shortfall, renew}`: the mode, how to launch the result (flags included), what is left unvalidated, why it ends below its mode's state, and a spent budget to renew after you answered |
+
+Findings gain the class `correction`. A finding whose remediation budget is spent and whose fixing units are not running is marked unresolved, and reopens only after you answer.
+
+**Limitations of delivery tracking.**
+
+- **L1 Artifacts.** No view of build caches or outputs. Reuse is by command text + spawn folder + a source-write counter (Edit/Write/NotebookEdit success, and non-read-only Bash that is not itself a build/suite/launch/profile command). Writes by the user's editor, other processes, background jobs, git operations of other sessions are invisible; `Rerun:` overrides a wrong hold.
+- **L2 Background shells.** Completion and exit status are not observable, so background Bash runs are never evidence and never reused.
+- **L3 Self-declared checks.** A no-tier check unit marked done by the orchestrator cannot be verified; the state record flags it `selfDeclared` and the journal shows it.
+- **L4 Free text.** `onPath`, `justify.reason`, `run`, `limits`, `shortfall` are checked for presence, length and (for limits) named finding ids, never for truth.
+- **L5 Risk.** Flowestra cannot classify a change as routine or high-risk.
+- **L6 No stop.** The mod can start, list and register agents but not stop one: a budget stop is a denial of further tool calls, not a kill.
+- **L7 User consent.** A user turn is a prompt submitted from the composer or the bridge, not a slash command, not a meta prompt. It proves the user was in the loop after the event, not that the user agreed.
+- **L8 Classification.** Command classes are patterns plus measured duration; an unknown build tool is expensive only after one run of 60 s or more.
+- **L9 Shared hardware.** Only `resource` names on units are honoured; a GPU used by a Bash command is unseen.
+- **L10 Prompt-only items:** when to message the user, flag design, merge/release approvals, not reopening approved decisions, the "does this advance delivery" test before delegating.
+- **L11 Reload.** The guard ledger is module memory: after a mod reload the first rerun is allowed. Task counters live on the slot and survive reloads and new sessions.
+- **L12 Folders.** A worker's folder is its spawn cwd; a `cd` inside the command is part of the command text, a `cd` in an earlier call is not seen.
+- **L13 Compaction.** The state message depends on the compaction hook; a `precompute` compaction is passed through untouched (its result could be stale).
+- **L14 Proof of work.** Evidence is "an accepted unit that claims to prove X"; the orchestrator's verdict (policy section 7) is the check on that claim.
+- **L15 Close.** A delivery task can be closed below its mode's state with a recorded shortfall; closing is abandonment, recorded, not a delivery.
 
 ## The Agent Board
 
