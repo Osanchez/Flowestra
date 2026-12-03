@@ -2942,13 +2942,13 @@ test('delivery: findings cap the levels (blocking, isolated, correction, relevan
   const base = fin(dtd([sw('I'), proofU('B', ['build']), proofU('C', ['critical']), proofU('R', ['regression'], 'full')], READY), 'I', 'B', 'C', 'R')
   const withF = (...fs: Finding[]): Board => ({ ...base, findings: fs })
   expect(reportOf(withF(fnd('f1', { class: 'blocking' }))).missing).toEqual(['resolving blocking finding f1'])
-  expect(reportOf(withF(fnd('f1', { class: 'blocking', state: 'unresolved' }))).state).toBe('buildable')
+  expect(reportOf(withF(fnd('f1', { class: 'blocking', state: 'unresolved' }))).state).toBe('none')
   const isolated = fnd('f1', { class: 'blocking', state: 'unresolved', cause: 'pre-existing', decision: 'isolate' })
   expect(reportOf(withF(isolated)).missing).toEqual(['limits naming f1'])
   const named = { ...withF(isolated), delivery: dl({ ...READY, limits: 'f1 is left alone', ends: { I: 0, B: 0, C: 0, R: 0 } }) }
   expect(reportOf(named).state).toBe('validated')
   const introduced = fnd('f1', { class: 'blocking', state: 'unresolved', cause: 'introduced', decision: 'isolate' })
-  expect(reportOf({ ...named, findings: [introduced] }).state).toBe('buildable')
+  expect(reportOf({ ...named, findings: [introduced] }).state).toBe('none')
   const corr = fnd('f2', { class: 'correction' })
   expect(reportOf(withF(corr)).missing).toEqual(['limits naming f2'])
   expect(reportOf({ ...named, findings: [corr], delivery: dl({ ...READY, limits: 'f2 pending', ends: { I: 0, B: 0, C: 0, R: 0 } }) }).missing).toEqual(['fixing correction f2'])
@@ -3180,7 +3180,8 @@ test('G-REV2 needs an open finding and a targeted check', () => {
   expect(spawnCheck(ok, opusSpawn('V'))).toBeNull()
   expect(spawnCheck({ ...ok, findings: [] }, opusSpawn('V'))).toBe(text)
   expect(spawnCheck({ ...ok, findings: [fnd('f1', { state: 'resolved' })] }, opusSpawn('V'))).toBe(text)
-  expect(spawnCheck({ ...ok, units: [reviewU('V', { check: 'full', justify: { finding: 'f1', reason: 'r' } })] }, opusSpawn('V'))).toBe(text)
+  const fullOk = fin({ ...ok, units: [reviewU('V', { check: 'full', justify: { finding: 'f1', reason: 'r' } }), sw('I')] }, 'I')
+  expect(spawnCheck(fullOk, opusSpawn('V'))).toBe(text)
   expect(spawnCheck({ ...ok, units: [reviewU('V', { check: 'targeted', justify: { reason: 'r' } })] }, opusSpawn('V'))).toBe(text)
 })
 
@@ -3443,7 +3444,7 @@ test('U17 a blocking defect the change introduced is not isolated or deferred', 
 
 test('an introduced blocking finding caps below safe-to-run and cannot be isolated, deferred or shortfalled (U11b, U17)', () => {
   const b = fin(dtd([sw('W', { check: 'targeted', proves: ['build', 'critical'] })], READY, { findings: [fnd('f1', { class: 'blocking', cause: 'introduced', state: 'unresolved' })] }), 'W')
-  expect(reportOf(b).state).toBe('buildable')
+  expect(reportOf(b).state).toBe('none')
   expect(updateRefusal(b, { findings: [{ id: 'f1', decision: 'isolate' }] })).toContain('is fixed, not isolated')
   expect(updateRefusal(b, { findings: [{ id: 'f1', decision: 'defer' }] })).toContain('is fixed, not deferred')
   const short = userAt({ ...b, delivery: { ...b.delivery!, shortfall: { reason: 'cut', at: T0 } } }, T0 + 1)
@@ -3504,4 +3505,24 @@ test('a task without delivery: phase done, reopen and reviews behave as 0.18.0',
   expect(updateRefusal(b, { findings: [{ id: 'f1', class: 'relevant', decision: 'isolate' }] })).toBeNull()
   expect(spawnCheck(b, opusSpawn('V'))).toBeNull()
   expect(deliveryReport(b, 't1')).toEqual({ state: 'none', required: 'safe-to-run', missing: [], selfDeclared: false })
+})
+
+test('B8: a pending review unit does not hold implemented', () => {
+  const b = fin(dtd([sw('I'), reviewU('V')]), 'I')
+  expect(reportOf(b).state).toBe('implemented')
+  expect(reportOf(dtd([reviewU('V')])).missing).toEqual(['implementation units none declared'])
+})
+
+test('B8: a rejected writing unit replaced by an accepted one gives implemented', () => {
+  const rejected = sw('I1', { verdict: 'rejected' })
+  const b = fin(dtd([rejected, sw('I2')]), 'I2')
+  expect(reportOf(b).state).toBe('implemented')
+  expect(reportOf({ ...b, units: [{ ...sw('I2'), declared: 'failed' as const }, ...b.units.filter(u => u.id === 'I1')] }).state).toBe('none')
+})
+
+test('B8: an isolated pre-existing blocking finding with limits naming it reaches safe-to-run', () => {
+  const f = fnd('f1', { class: 'blocking', cause: 'pre-existing', decision: 'isolate' })
+  const b = fin(dtd([sw('W', { check: 'targeted', proves: ['build', 'critical'] })], { run: 'go', limits: 'f1 stays broken' }, { findings: [f] }), 'W')
+  expect(reportOf(b).state).toBe('safe-to-run')
+  expect(reportOf({ ...b, delivery: { ...b.delivery!, limits: 'something' } })).toMatchObject({ state: 'buildable', missing: ['limits naming f1'] })
 })

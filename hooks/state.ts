@@ -1970,13 +1970,17 @@ export function deliveryReport(board: Board, taskId: string | null = board.taskI
   let state: DeliveryState = 'none'
   let selfDeclared = false
   const fail = (missing: string[]): DeliveryReport => ({ state, required, missing, selfDeclared })
-  // 1. implemented (B1: writing tier units and units without check or investigate; a writing unit with check also proves)
-  const mustFinish = units.filter(u => (unitTier(u) !== null && isWriting(u.kind)) || (!u.check && !u.investigate))
+  // 1. implemented (B1, B8): writing tier units and units without check, investigate or review kind; superseded (rejected, failed) ones left out
+  const capsBlocking = (f: Finding): boolean =>
+    f.class === 'blocking' && (f.state === 'open' || f.state === 'unresolved') && !(f.decision === 'isolate' && f.cause !== undefined && CAUSE_NOT_REPAIRED.includes(f.cause))
+  const mustFinish = units.filter(
+    u => u.verdict !== 'rejected' && u.declared !== 'failed' && ((unitTier(u) !== null && isWriting(u.kind)) || (!u.check && !u.investigate && u.kind !== 'review')),
+  )
   const unfinished = mustFinish.filter(u => !finishedOk(board, taskId, u))
-  const openBlocking = findings.filter(f => f.class === 'blocking' && f.state === 'open')
-  if (units.length === 0 || unfinished.length > 0 || openBlocking.length > 0) {
+  const openBlocking = findings.filter(capsBlocking)
+  if (mustFinish.length === 0 || unfinished.length > 0 || openBlocking.length > 0) {
     const missing: string[] = []
-    if (units.length === 0) missing.push('implementation units none declared')
+    if (mustFinish.length === 0) missing.push('implementation units none declared')
     else if (unfinished.length > 0) missing.push(`implementation units ${listIds(unfinished)}`)
     if (openBlocking.length > 0) missing.push(`resolving blocking finding ${listIds(openBlocking)}`)
     return fail(missing)
@@ -2003,7 +2007,7 @@ export function deliveryReport(board: Board, taskId: string | null = board.taskI
   pending = false
   miss = proof('critical', 'an accepted critical check')
   if (miss) missing3.push(miss)
-  const capping = findings.filter(f => f.class === 'blocking' && (f.state === 'open' || f.state === 'unresolved') && !(f.decision === 'isolate' && f.cause !== undefined && CAUSE_NOT_REPAIRED.includes(f.cause)))
+  const capping = findings.filter(capsBlocking)
   if (capping.length > 0) missing3.push(`resolving blocking finding ${listIds(capping)}`)
   if (!given(d.run)) missing3.push('run instructions')
   const named = [...findings.filter(f => f.class === 'correction' && f.state === 'open'), ...findings.filter(f => f.decision === 'isolate' && f.state !== 'resolved')]
