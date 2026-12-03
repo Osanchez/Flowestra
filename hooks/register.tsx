@@ -2697,7 +2697,7 @@ export const register: Register = (on, options) => {
   }).catch(($, e, next) => next(e))
 
   // A compaction of the main conversation (0.19.0): the summarizer is told to keep the ids, and the board's
-  // state goes in as a message right after the summary. Any other loop, and a precompute, pass untouched.
+  // state is appended to the summary's text (B9). Any other loop, and a precompute, pass untouched.
   on('session.compact', async ($, e, next) => {
     if (e.agentId !== undefined || e.trigger === 'precompute') return next(e)
     const told = { ...e, instructions: [e.instructions, COMPACT_INSTRUCTION].filter(Boolean).join('\n\n') }
@@ -2706,8 +2706,10 @@ export const register: Register = (on, options) => {
       if (compacted.skip !== undefined || !Array.isArray(compacted.messages) || compacted.messages.length === 0) return compacted
       const text = await compactionOf($, await read($, boardAtom))
       if (text === '') return compacted
+      // B9: the state goes into the summary message's own text (the first message), never a message of its own
       const [summary, ...rest] = compacted.messages
-      return { ...compacted, messages: [summary!, { role: 'user' as const, text, toolUses: [] }, ...rest] }
+      if (summary === undefined || typeof summary.text !== 'string') return compacted
+      return { ...compacted, messages: [{ ...summary, text: `${summary.text}\n\n${text}` }, ...rest] }
     } catch {
       return compacted
     }

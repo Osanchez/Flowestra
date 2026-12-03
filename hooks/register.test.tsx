@@ -3194,22 +3194,20 @@ test('0.19.0: session.compact inserts the delivery state after the summary for t
   await start($)
   // no task open: the summary goes through as the engine made it, with the instruction added
   const bare: any = await $.session.compact({ instructions: 'the plan', trigger: 'plugin', messages: [MSG] } as any)
-  expect(bare.messages.map((m: any) => m.text)).toEqual(['SUMMARY', 'kept'])
+  expect(bare.messages.map((m: any) => m.text)).toEqual(['SUMMARY', 'kept']) // no task open: nothing appended
   expect(seen[0].instructions).toBe('the plan\n\nKeep Flowestra task ids, unit ids and finding ids exactly as written.')
   await lightTask($, w)
   await spawn($, 'Write it', { name: 'w' })
   const done: any = await $.session.compact({ trigger: 'manual', messages: [MSG] } as any)
-  expect(done.messages.map((m: any) => m.text).filter((t: string) => t !== 'SUMMARY' && t !== 'kept')).toHaveLength(1)
-  expect(done.messages[0].text).toBe('SUMMARY')
-  expect(done.messages[2].text).toBe('kept')
-  const state = done.messages[1]
+  expect(done.messages).toHaveLength(2) // no message added
+  expect(done.messages[1].text).toBe('kept')
+  const state = done.messages[0]
   expect(state.role).toBe('user')
-  expect(state.toolUses).toEqual([])
-  expect(state.text).toContain('Flowestra state after compaction')
+  expect(state.text.startsWith('SUMMARY\n\nFlowestra state after compaction')).toBe(true)
   expect(state.text).toContain('task task-1 · executing · experimental mode · none, done needs safe-to-run')
   expect(state.text).toContain('units: running w')
   expect(state.text).toContain('budgets: investigations 0/2')
-  expect(state.text.length).toBeLessThanOrEqual(900)
+  expect(state.text.length - 'SUMMARY\n\n'.length).toBeLessThanOrEqual(900)
   expect(seen[1].instructions).toBe('Keep Flowestra task ids, unit ids and finding ids exactly as written.')
   // a subagent's own compaction and a precompute pass untouched
   const sub: any = await $.session.compact({ agentId: 'agent-write', trigger: 'auto', messages: [MSG] } as any)

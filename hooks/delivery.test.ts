@@ -87,7 +87,7 @@ describe('requiredState and atLeast', () => {
   test('atLeast follows STATE_ORDER', () => {
     expect(STATE_ORDER).toEqual(['none', 'implemented', 'buildable', 'safe-to-run', 'validated', 'production-ready'])
     for (let a = 0; a < STATE_ORDER.length; a++) {
-      for (let b = 0; b < STATE_ORDER.length; b++) expect(atLeast(STATE_ORDER[a], STATE_ORDER[b])).toBe(a >= b)
+      for (let b = 0; b < STATE_ORDER.length; b++) expect(atLeast(STATE_ORDER[a]!, STATE_ORDER[b]!)).toBe(a >= b)
     }
   })
 })
