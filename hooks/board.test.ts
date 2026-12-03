@@ -573,7 +573,7 @@ describe('answers', () => {
     expect(BOARD_TOOL_DESCRIPTION).toContain('- taskId: the task (workstream) this update is about: a short fixed id (2 to 32 characters, a-z, 0-9 and "-").')
     expect(BOARD_TOOL_DESCRIPTION).toContain('switch first for another.')
     expect(BOARD_TOOL_DESCRIPTION).toContain('Never call it alone')
-    expect(BOARD_TOOL_DESCRIPTION).toContain('a unit may be declared in the response that spawns it')
+    expect(BOARD_TOOL_DESCRIPTION).toContain('declare a unit in the response that spawns it')
     expect(BOARD_TOOL_DESCRIPTION).not.toContain('before you start each wave')
     expect(BOARD_TOOL_DESCRIPTION).toContain('- repo: the absolute path of the repository or folder the task works in (default: this session\'s).')
     expect(BOARD_TOOL_DESCRIPTION).toContain('- close: true closes the active task.')
