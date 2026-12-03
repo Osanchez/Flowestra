@@ -115,6 +115,7 @@ export type Delivery = {
   grants: Partial<Record<BudgetName, number>>      // renewals granted after user turns
   exhausted: Partial<Record<BudgetName, number>>   // epoch ms the budget was spent; cleared by renew
   writes: number                                   // source writes attributed to this task
+  ends?: Record<string, number>                    // unit id -> `writes` when that unit ended (proof freshness; persisted)
 }
 export type UnitRun = { firstAt: number; attempts: number; raises: number; writesEnd?: number }      // attempts: fresh spawns and resumes (not nested children); raises: budget increases after firstAt
 export type CommMode = 'concise' | 'normal' | 'verbose'
