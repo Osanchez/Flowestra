@@ -811,7 +811,7 @@ export const BOARD_TOOL_DESCRIPTION = [
   '- mark: {unit id: accepted or rejected, or for your own unit pending, done or failed}: sets verdicts and states without resending units.',
   '- delivery: the task\'s mode (experimental, standard or production), run (how to launch it, flags included), limits (what is left unvalidated), shortfall (why it ends below its mode\'s state) and renew (a spent budget, after the user answered). Its state is derived from accepted checks: never sent.',
   'A unit a worker carries out with no tier, no kind or no complete audit line is refused; a unit you carry out yourself has no tier and takes declared instead. A unit that uses another unit\'s results names it in its dependsOn.',
-  'Running, blocked, done and token counts are measured by the board from the agents themselves: never send token counts or any other field.',
+  'Running, blocked, done and token counts are measured by the board: never send them or any other field.',
   'Invalid input is refused with the reason and the board keeps its previous value.',
 ].join('\n')
 

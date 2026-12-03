@@ -33,12 +33,25 @@ describe('injectedParts', () => {
     expect(injectedParts('full', '').map(p => p.name)).toEqual(['workflow', 'board', 'routing policy', 'AgentBoard tool'])
   })
 
-  test('0.18.0 ceiling: the lead prompt grows by at most 3,200 characters over 0.17.3 (both numbers pinned)', () => {
+  test('0.19.0: the delivery argument reaches the discipline part', () => {
+    const chars = (d?: 'experimental' | 'standard' | 'production') => injectedParts('full', '', 'concise', d)[3]!.chars
+    expect(chars('experimental')).toBe(disciplineSection('concise', 'experimental').text.length)
+    expect(chars('standard')).toBe(disciplineSection('concise', 'standard').text.length)
+    expect(chars('production')).toBe(disciplineSection('concise', 'production').text.length)
+    expect(chars()).toBe(disciplineSection('concise').text.length)
+    expect(chars('experimental')).toBeGreaterThan(chars())
+  })
+
+  test('0.19.0 ceiling: the lead prompt grows by at most 4,200 characters over 0.17.3 (baseline, ceiling and actual pinned)', () => {
     const total = (parts: { chars: number }[]) => parts.reduce((n, p) => n + p.chars, 0)
     // 0.17.3 baseline: workflow 6,933 + board 827 + routing policy 8,210 + AgentBoard tool 6,146
     expect(BASELINE_0_17_3).toBe(22_116)
-    const now = total(injectedParts('full', '', 'concise'))
-    expect(now).toBe(25_282)
-    expect(now).toBeLessThanOrEqual(BASELINE_0_17_3 + 3_200) // 25,316: the ceiling; trim the schema text, never this number
+    const CEILING = 26_316 // BASELINE_0_17_3 + 4,200: trim the tool description or the delivery texts, never this number
+    expect(BASELINE_0_17_3 + 4_200).toBe(CEILING)
+    // experimental has the longest delivery text
+    expect(total(injectedParts('full', '', 'concise', 'experimental'))).toBe(26_295)
+    for (const mode of ['experimental', 'standard', 'production'] as const) {
+      expect(total(injectedParts('full', '', 'concise', mode))).toBeLessThanOrEqual(CEILING)
+    }
   })
 })

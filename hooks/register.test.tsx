@@ -3002,3 +3002,290 @@ test('0.18.0 (A12): a haiku nested child is always the plain worker', { options:
   await spawn($, 'Locate things', { parentAgentId: 'agent-lead', subagentType: workerType('haiku') })
   expect(w.spawned.at(-1).subagentType).toBe(workerType('haiku'))
 })
+
+// ---------------------------------------------------------------- 0.19.0: delivery velocity wiring (V7)
+
+const lines = (r: any): string[] => String(r.result).split('\n')
+const MSG = { role: 'user', text: 'the whole conversation', toolUses: [] }
+
+/** One light-path unit (it writes, and its accepted check proves build and critical), declared with the phase executing: the task has a delivery record from the start. */
+async function lightTask($: any, w: World, extra: Record<string, unknown> = {}): Promise<void> {
+  await declare($, w, [unit('w', 'sonnet', { check: 'targeted', proves: ['build', 'critical'] })], { task: 'Ship it', phase: 'executing', ...extra })
+}
+
+/** The worker of `lightTask` runs and ends; the orchestrator accepts it and records the run instructions and the limits. */
+async function deliverLight($: any, w: World): Promise<any> {
+  await spawn($, 'Write it', { name: 'w' })
+  await complete($, 'agent-write', 'answer')
+  return $.tool.call({ tool: BOARD_TOOL_FULL_NAME, mark: { w: 'accepted' }, delivery: { run: 'npm start', limits: 'none known' } } as any)
+}
+
+test('0.19.0: a task that reaches executing gets a delivery record in the mode setting', { options: { deliveryMode: 'standard' } }, async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await lightTask($, w)
+  expect(boardOf(w).delivery?.mode).toBe('standard')
+})
+
+test("0.19.0: runnable line once when the mode's state is reached", async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await lightTask($, w)
+  const reached = await deliverLight($, w)
+  expect(boardOf(w).delivery?.state).toBe('safe-to-run')
+  // the lines F2, D1, D2, D3 and D4 follow the summary in the spec's order
+  expect(lines(reached).slice(1, 4)).toEqual([
+    'delivery task-1: none → safe-to-run',
+    'runnable: task task-1 is safe-to-run, what experimental mode needs; tell the user, with its run instructions and limits',
+    'progress: task-1: done 1/1 · running none · blockers none · to deliver: nothing',
+  ])
+  expect(lines(reached)).toHaveLength(5) // and the tracked-workers line
+  const again: any = await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, wave: 2 } as any)
+  expect(again.result).not.toContain('runnable:')
+  expect(again.result).not.toContain('delivery task-1')
+})
+
+test('0.19.0: the state change is audited as a delivery line', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await lightTask($, w)
+  await deliverLight($, w)
+  const audit = w.files[AUDIT_FILE] ?? ''
+  expect(audit).toContain(' | delivery | task-1 | none → safe-to-run\n')
+})
+
+test('0.19.0: the deliveryMode setting reaches the discipline section', { options: { deliveryMode: 'production' } }, async ($, on) => {
+  const { main } = await composeBoth($, on)
+  const section = main.find((s: any) => s.id === DISCIPLINE_ID)
+  expect(section.text).toContain('Delivery (production): build the whole approved spec')
+})
+
+test('0.19.0: the settings flow through to the new task, and the budget scale to the limits in the journal state', { options: { deliveryMode: 'production', deliveryBudgets: 'tight' } }, async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await lightTask($, w, { repo: '/work/main' })
+  await spawn($, 'Write it', { name: 'w' })
+  expect(boardOf(w).delivery?.mode).toBe('production')
+  const state = Object.entries(w.files).find(([path]) => path.endsWith('/state.md'))?.[1] ?? ''
+  expect(state).toContain('delivery: production')
+  // tight halves the production table: expensive 16 -> 8
+  expect(state).toContain('expensive 0/8')
+})
+
+test('0.19.0: the guard counts a source write and an expensive run against the task, and a spent budget is told once', { options: { deliveryBudgets: 'tight' } }, async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await lightTask($, w)
+  await spawn($, 'Write it', { name: 'w' })
+  await complete($, 'agent-write', 'answer')
+  await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, mark: { w: 'accepted' } } as any) // nothing is ready any more
+  await $.tool.call({ tool: 'Edit', file_path: '/work/main/src/a.ts', old_string: 'a', new_string: 'b' } as any)
+  expect(boardOf(w).delivery?.writes).toBe(1)
+  await $.tool.call({ tool: 'Bash', command: 'npm test', description: 'Full suite, expect all pass' } as any)
+  await $.tool.call({ tool: 'Bash', command: 'pytest', description: 'Python suite, expect all pass' } as any)
+  expect(boardOf(w).delivery?.used.expensive).toBe(2)
+  expect(boardOf(w).delivery?.exhausted.expensive).toBeUndefined()
+  await $.tool.call({ tool: 'Bash', command: 'cargo test', description: 'Rust suite, expect all pass' } as any)
+  expect(boardOf(w).delivery?.used.expensive).toBe(3)
+  expect(boardOf(w).delivery?.exhausted.expensive).toBeDefined()
+  expect(auditWrites(w).map(x => x.text).join('')).toMatch(/ \| delivery \| task-1 \| budget expensive spent \| 3\/3\n/)
+  const told: any = await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, wave: 2 } as any)
+  expect(told.result).toContain('budget expensive spent in task task-1 (3/3): decide to deliver, defer, isolate or escalate; it is renewed only by delivery renew after the user answers')
+  const quiet: any = await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, wave: 3 } as any)
+  expect(quiet.result).not.toContain('budget expensive spent')
+  // the next expensive run is held, and counted in the noticed line
+  const held: any = await $.tool.call({ tool: 'Bash', command: 'go test ./...', description: 'Another suite, expect all pass' } as any)
+  expect(held.deny).toContain('has used its 3 expensive run(s)')
+  const noticed: any = await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, wave: 4 } as any)
+  expect(noticed.result).toContain('noticed since your last board update: 1 expensive run held')
+})
+
+test('0.19.0: a guard that throws still lets the tool run, with a delivery task open', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await lightTask($, w)
+  w.hollowBoard = true
+  const r: any = await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'agent-x' } as any)
+  expect(r.result).toBe('ran')
+  expect(r.deny).toBeUndefined()
+})
+
+test('0.19.0: a spawn records its folder for the guard: a subagent run is held as a rerun of the same folder', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await lightTask($, w)
+  await spawn($, 'Write it', { name: 'w', cwd: '/work/other' })
+  expect(w.spawned.at(-1).cwd).toBe('/work/other')
+  await $.tool.call({ tool: 'Bash', command: 'npm run build', description: 'Build, expect it to pass', agentId: 'agent-write' } as any)
+  const same: any = await $.tool.call({ tool: 'Bash', command: 'npm run build', description: 'Build, expect it to pass', agentId: 'agent-write' } as any)
+  expect(same.deny).toContain('no source file has changed since')
+  // the main loop works in another folder: the same command is not a rerun there
+  const main: any = await $.tool.call({ tool: 'Bash', command: 'npm run build', description: 'Build, expect it to pass' } as any)
+  expect(main.deny).toBeUndefined()
+})
+
+test('0.19.0: AS2 runs a full check unit in the background while units are ready', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await declare($, w, [unit('i'), unit('rv', 'sonnet', { kind: 'review' }), unit('f', 'sonnet', { kind: 'execute', check: 'full', proves: ['regression'] })], { task: 'Ship it', phase: 'executing' })
+  await spawn($, 'Impl it', { name: 'i' })
+  await complete($, 'agent-impl', 'answer')
+  await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, mark: { i: 'accepted' } } as any) // implemented: the full check may start
+  const gone: any = await spawn($, 'Fullrun the check', { name: 'f', tool_use_id: 'tu-full' })
+  expect(gone.deny).toBeUndefined()
+  expect(w.spawned.at(-1).background).toBe(true)
+  // the Agent hook tells it once, before the ready line
+  const told: any = await $.tool.call({ tool: 'Agent', tool_use_id: 'tu-full', subagent_type: workerType('sonnet'), prompt: 'go', description: 'Fullrun the check' } as any)
+  expect(told.context[0]).toBe('Flowestra: unit f runs in the background so units rv can start; you are told when it ends.')
+  expect(told.context[1]).toBe('Flowestra: ready to start now: rv.')
+  const again: any = await $.tool.call({ tool: 'Agent', tool_use_id: 'tu-full', subagent_type: workerType('sonnet'), prompt: 'go', description: 'Fullrun the check' } as any)
+  expect((again.context ?? []).some((c: string) => c.includes('runs in the background'))).toBe(false)
+})
+
+test('0.19.0: AS2 leaves a check unit alone when no other unit is ready, and a plain unit alone', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await declare($, w, [unit('s1'), unit('s2', 'sonnet', { check: 'integration', proves: ['regression'], dependsOn: ['s1'] })], { task: 'Ship it', phase: 'executing' })
+  await spawn($, 'Write it', { name: 's1' })
+  expect(w.spawned.at(-1).background).toBe(false)
+  await complete($, 'agent-write', 'answer')
+  await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, mark: { s1: 'accepted' } } as any)
+  await spawn($, 'Integrate it', { name: 's2' })
+  expect(w.spawned.at(-1).background).toBe(false) // nothing else was ready
+})
+
+test('0.19.0: a composer prompt sets userTurnAt; a task notification or slash command does not', async ($, on) => {
+  const w = world()
+  const clock = engine(on, w)
+  on('prompt.submit', (_: any, e: any) => ({ text: e.text }))
+  await start($)
+  await declare($, w, [unit('s1')], { task: 'Ship it' })
+  const submit = (extra: Record<string, unknown>) => $.prompt.submit({ text: 'go on', ...extra } as any)
+  await submit({ origin: { kind: 'task-notification' } })
+  expect(boardOf(w).userTurnAt).toBeUndefined()
+  await submit({ origin: { kind: 'composer' }, command: { name: 'board', args: '' } })
+  expect(boardOf(w).userTurnAt).toBeUndefined()
+  await submit({ origin: { kind: 'composer' }, isMeta: true })
+  expect(boardOf(w).userTurnAt).toBeUndefined()
+  await submit({ origin: { kind: 'composer' } })
+  expect(boardOf(w).userTurnAt).toBe(T0)
+  await clock.advance(5000)
+  await submit({ origin: { kind: 'bridge' } })
+  expect(boardOf(w).userTurnAt).toBe(T0 + 5000)
+})
+
+test('0.19.0: session.compact inserts the delivery state after the summary for the main conversation only', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  const seen: any[] = []
+  on('session.compact', (_: any, e: any) => {
+    seen.push(e)
+    return { messages: [{ role: 'user', text: 'SUMMARY', toolUses: [] }, { role: 'assistant', text: 'kept', toolUses: [] }] }
+  })
+  await start($)
+  // no task open: the summary goes through as the engine made it, with the instruction added
+  const bare: any = await $.session.compact({ instructions: 'the plan', trigger: 'plugin', messages: [MSG] } as any)
+  expect(bare.messages.map((m: any) => m.text)).toEqual(['SUMMARY', 'kept'])
+  expect(seen[0].instructions).toBe('the plan\n\nKeep Flowestra task ids, unit ids and finding ids exactly as written.')
+  await lightTask($, w)
+  await spawn($, 'Write it', { name: 'w' })
+  const done: any = await $.session.compact({ trigger: 'manual', messages: [MSG] } as any)
+  expect(done.messages.map((m: any) => m.text).filter((t: string) => t !== 'SUMMARY' && t !== 'kept')).toHaveLength(1)
+  expect(done.messages[0].text).toBe('SUMMARY')
+  expect(done.messages[2].text).toBe('kept')
+  const state = done.messages[1]
+  expect(state.role).toBe('user')
+  expect(state.toolUses).toEqual([])
+  expect(state.text).toContain('Flowestra state after compaction')
+  expect(state.text).toContain('task task-1 · executing · experimental mode · none, done needs safe-to-run')
+  expect(state.text).toContain('units: running w')
+  expect(state.text).toContain('budgets: investigations 0/2')
+  expect(state.text.length).toBeLessThanOrEqual(900)
+  expect(seen[1].instructions).toBe('Keep Flowestra task ids, unit ids and finding ids exactly as written.')
+  // a subagent's own compaction and a precompute pass untouched
+  const sub: any = await $.session.compact({ agentId: 'agent-write', trigger: 'auto', messages: [MSG] } as any)
+  expect(sub.messages.map((m: any) => m.text)).toEqual(['SUMMARY', 'kept'])
+  expect(seen[2].instructions).toBeUndefined()
+  const pre: any = await $.session.compact({ trigger: 'precompute', messages: [MSG] } as any)
+  expect(pre.messages.map((m: any) => m.text)).toEqual(['SUMMARY', 'kept'])
+  expect(seen[3].instructions).toBeUndefined()
+})
+
+test('0.19.0: a compaction a hook beneath vetoed is returned as it is', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  on('session.compact', () => ({ skip: 'not now' }))
+  await start($)
+  await lightTask($, w)
+  const r: any = await $.session.compact({ trigger: 'manual', messages: [MSG] } as any)
+  expect(r.skip).toBe('not now')
+})
+
+test('0.19.0 (B2): closing a delivery task below its mode writes the close audit line with the shortfall', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await lightTask($, w)
+  const refused: any = await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, close: true } as any)
+  expect(refused.deny).toBe('close: task "task-1" is none and experimental mode needs safe-to-run: send delivery shortfall with the reason in this update to close it below that')
+  const closed: any = await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, close: true, delivery: { shortfall: 'the user dropped it' } } as any)
+  expect(closed.deny).toBeUndefined()
+  expect(auditWrites(w).map(x => x.text).join('')).toContain(' | delivery | task-1 | closed at none: the user dropped it\n')
+})
+
+test('0.19.0: the answer lines F2, D1, D2, D3, D4 follow the summary in the spec order, before the noticed line', { options: { deliveryBudgets: 'tight' } }, async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await declare(
+    $,
+    w,
+    [unit('w', 'sonnet', { check: 'targeted', proves: ['build', 'critical'] }), unit('r1', 'sonnet', { remedies: 'f1' }), unit('r2', 'sonnet', { remedies: 'f2' })],
+    {
+      task: 'Ship it',
+      phase: 'executing',
+      findings: [
+        { id: 'f1', class: 'correction', cause: 'introduced', note: 'wrong total' },
+        { id: 'f2', class: 'correction', cause: 'introduced', note: 'wrong tax' },
+      ],
+    },
+  )
+  await spawn($, 'Alpha repair', { name: 'r1' })
+  await spawn($, 'Beta repair', { name: 'r2' })
+  await spawn($, 'Write it', { name: 'w' })
+  for (const id of ['agent-alpha', 'agent-beta', 'agent-write']) await complete($, id, 'answer')
+  await spawn($, 'Nested helper', { parentAgentId: 'agent-x' }) // a counter for the noticed line
+  const r: any = await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, mark: { w: 'accepted', r1: 'accepted', r2: 'accepted' }, delivery: { run: 'npm start', limits: 'f1 and f2 are not fixed' } } as any)
+  const text = lines(r)
+  const at = (needle: string) => text.findIndex(l => l.startsWith(needle))
+  const order = [
+    'finding f1: its remediation budget is spent; record its decision (isolate, defer or escalate)',
+    'delivery task-1: none → safe-to-run',
+    'runnable: task task-1 is safe-to-run',
+    'budget remediation spent in task task-1 (2/2)',
+    'progress: task-1:',
+    'noticed since your last board update',
+  ].map(at)
+  expect(order.every(i => i > 0)).toBe(true)
+  expect([...order].sort((a, b) => a - b)).toEqual(order)
+})
+
+test('0.19.0 (B6): a Blocking: pass counts the blocking budget only', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await declare($, w, [unit('w', 'sonnet', { check: 'targeted', proves: ['build', 'critical'] }), unit('s1')], { task: 'Ship it', phase: 'executing' })
+  const r: any = await $.tool.call({ tool: 'Bash', command: 'npm test', description: 'Blocking: suite that s1 waits on, expect all pass' } as any)
+  expect(r.deny).toBeUndefined()
+  expect(boardOf(w).delivery?.used.blocking).toBe(1)
+  expect(boardOf(w).delivery?.used.expensive).toBe(0)
+})

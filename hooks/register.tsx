@@ -120,13 +120,15 @@
 import { atom, read, update } from 'claude-code'
 import type { AgentSpawnInput, EngineInterface, Next, Register, Timer, ToolCallInput, ToolCallResult, TurnUsage } from 'claude-code'
 
-import type { Board, GateCheck, GateFault, GateHealth, GateOutcome, LogEntry, TaskSlot, Tier, Unit, UngatedMark, Verdict, WorkerModels } from '../types'
+import type { Board, DeliveryMode, DeliveryState, GateCheck, GateFault, GateHealth, GateOutcome, LogEntry, TaskSlot, Tier, Unit, UngatedMark, Verdict, WorkerModels } from '../types'
 import { communicationMode, nestedDepthOf } from './comms'
 import type { CommMode } from './comms'
+import { BUDGET_NAMES, atLeast, budgetScaleOf, compactionText, deliveryModeOf, limitOf, progressLine, requiredState } from './delivery'
+import type { BudgetScale } from './delivery'
 import { assignmentBlock, missingSections } from './contract'
 import { failOpen, runCheck } from './guard'
-import { C3_CONTEXT, afterCall, beforeCall, checkReport, classifyMcp, newLedger, stableHash } from './guard-calls'
-import type { BeforeResult, CallInfo, CallLedger, CallResult } from './guard-calls'
+import { AUDIT_CAP, C3_CONTEXT, afterCall, beforeCall, checkReport, classifyMcp, newLedger, stableHash } from './guard-calls'
+import type { BeforeResult, CallInfo, CallLedger, CallResult, CallTask } from './guard-calls'
 import {
   GATE_SHAPE,
   UNGATED_SHORT,
@@ -226,8 +228,11 @@ import {
   auditIssue,
   barred,
   barredUnit,
+  blockingFindingFor,
   boardFreeCheck,
+  bumpDelivery,
   coveringUnit,
+  deliveryReport,
   denyFork,
   emptyBoard,
   emptyLive,
@@ -241,6 +246,7 @@ import {
   rootOf,
   rowAgents,
   runTier,
+  settleDelivery,
   settleFindings,
   shownBoxes,
   slotOf,
@@ -328,6 +334,9 @@ let gateNoticed = false
 // The communication and nestedDepth settings (0.18.0), set once per module load by `register` like policyNow.
 let commNow: CommMode = 'concise'
 let nestedDepthNow: 1 | 2 | 3 = 1
+// The deliveryMode and deliveryBudgets settings (0.19.0), set once per module load by `register`.
+let deliveryModeNow: DeliveryMode = 'experimental'
+let budgetScaleNow: BudgetScale = 'default'
 
 // Execution discipline (0.18.0), all in module memory (a reload drops it; session.start resets it):
 // the tool-call guard's ledger, the counters the "noticed" answer line reports, the finding settlements
@@ -335,8 +344,11 @@ let nestedDepthNow: 1 | 2 | 3 = 1
 // per task, the briefs of the workers this module load started (for the restated-brief detector), and
 // the main loop's previous answer (for the repeat detector, C3).
 let ledger: CallLedger = newLedger()
-type Noticed = { mcp: Record<string, number>; poll: number; rerun: number; budget: number; nested: number; dup: number; long: number; restates: number }
-const emptyNoticed = (): Noticed => ({ mcp: {}, poll: 0, rerun: 0, budget: 0, nested: 0, dup: 0, long: 0, restates: 0 })
+type Noticed = {
+  mcp: Record<string, number>; poll: number; rerun: number; budget: number; nested: number; dup: number; long: number; restates: number
+  expensive: number; invalidate: number; async: number // 0.19.0: the guard's expensive-run, cache-clearing and foreground-run holds
+}
+const emptyNoticed = (): Noticed => ({ mcp: {}, poll: 0, rerun: 0, budget: 0, nested: 0, dup: 0, long: 0, restates: 0, expensive: 0, invalidate: 0, async: 0 })
 let noticed: Noticed = emptyNoticed()
 let pendingSettled: string[] = []
 let announced = new Map<string, Set<string>>()
@@ -345,7 +357,32 @@ let briefs = new Map<string, string>()
 let previousMain = ''
 let c3Pending = false
 
+// Delivery velocity (0.19.0), module memory like the above. `spawnCwds`: where each agent this module load
+// started runs (X2 compares folders). `asyncNotes`: spawns AS2 rewrote to the background, by the Agent
+// call's tool_use_id, told once by the Agent hook. The pending lines are what settlements made outside an
+// AgentBoard answer (a completion, a spawn, a guard counter) leave for the next one: state changes (D1, D2),
+// remediation budgets spent (F2), tasks whose progress is due (D4); `budgetTold` remembers which spent
+// budget (task, name) was told at which `exhausted` time (D3).
+const spawnCwds = new Map<string, string>()
+type AsyncNote = { unit: string; others: string[] }
+let asyncNotes = new Map<string, AsyncNote>()
+type StateChange = { taskId: string; from: DeliveryState; to: DeliveryState; selfDeclared: boolean }
+let pendingChanges: StateChange[] = []
+let pendingRemediation: string[] = []
+let progressDue = new Set<string>()
+let budgetTold = new Map<string, number>()
+
+function resetDelivery(): void {
+  asyncNotes = new Map()
+  pendingChanges = []
+  pendingRemediation = []
+  progressDue = new Set()
+  budgetTold = new Map()
+}
+
 function resetDiscipline(): void {
+  spawnCwds.clear()
+  resetDelivery()
   ledger = newLedger()
   noticed = emptyNoticed()
   pendingSettled = []
@@ -353,6 +390,13 @@ function resetDiscipline(): void {
   briefs = new Map()
   previousMain = ''
   c3Pending = false
+}
+
+/** Keeps the folder an agent runs in (X2); the oldest go past BRIEFS_MAX. */
+function rememberCwd(agentId: string, cwd: string): void {
+  spawnCwds.delete(agentId)
+  spawnCwds.set(agentId, cwd)
+  while (spawnCwds.size > BRIEFS_MAX) spawnCwds.delete(spawnCwds.keys().next().value as string)
 }
 
 /** Keeps a worker's brief for the restated-brief detector; the oldest go past BRIEFS_MAX. */
@@ -377,6 +421,9 @@ function takeNoticed(): string {
   if (n.budget > 0) parts.push(`${plural(n.budget, 'tool call')} stopped past a budget`)
   if (n.nested > 0) parts.push(`${plural(n.nested, 'nested spawn')} refused`)
   if (n.dup > 0) parts.push(`${plural(n.dup, 'duplicate spawn')} refused`)
+  if (n.expensive > 0) parts.push(`${plural(n.expensive, 'expensive run')} held`)
+  if (n.invalidate > 0) parts.push(`${plural(n.invalidate, 'cache-clearing command')} held`)
+  if (n.async > 0) parts.push(`${plural(n.async, 'foreground run')} held`)
   if (n.long > 0) parts.push(plural(n.long, 'long report'))
   if (n.restates > 0) parts.push(`${plural(n.restates, 'report')} restating ${n.restates === 1 ? 'its' : 'their'} brief`)
   return parts.length === 0 ? '' : `noticed since your last board update: ${parts.join(', ')}`
@@ -427,27 +474,115 @@ async function changeBoard($: EngineInterface, fn: (b: Board) => Board, at: numb
 }
 
 /**
- * changeBoard with finding settlement (0.18.0): `fn`'s board goes through settleFindings in the same
- * write, and what it settled is returned. A settlement that throws leaves the board as `fn` made it.
+ * changeBoard with settlement (0.18.0, 0.19.0): `fn`'s board goes through settleFindings and then
+ * settleDelivery (the derived state, remediation budgets) in the same write, and what findings settled is
+ * returned. A settlement that throws leaves the board as `fn` (or the step before) made it. What the delivery
+ * settlement changed is queued for the next answer and written to the audit file (noteDelivery).
  */
 async function changeAndSettle($: EngineInterface, fn: (b: Board) => Board, at: number): Promise<Settled> {
   let settled: Settled = []
+  let first: Board | null = null
+  let last: Board | null = null
+  let changes: StateChange[] = []
+  let remediation: Array<{ taskId: string; findingId: string }> = []
   await changeBoard(
     $,
     b => {
-      const next = fn(b)
+      first = b
+      let next = fn(b)
       try {
         const r = settleFindings(next, at)
         settled = r.settled
-        return r.board
+        next = r.board
       } catch {
         settled = []
-        return next
       }
+      changes = []
+      remediation = []
+      try {
+        const d = settleDelivery(next, at, budgetScaleNow)
+        next = d.board
+        changes = d.changes.map(c => ({ ...c, selfDeclared: slotOf(d.board, c.taskId)?.delivery?.selfDeclared === true }))
+        remediation = d.remediation
+      } catch {
+        changes = []
+        remediation = []
+      }
+      last = next
+      return next
     },
     at,
   )
+  try {
+    if (first !== null && last !== null) await noteDelivery($, first, last, changes, remediation, at)
+  } catch {
+    // the delivery lines are missing this time; the board stands
+  }
   return settled
+}
+
+/** An audit line under the shared 200-line cap of the guard's ledger (the cap line once, then none); null past it. */
+function cappedAudit(line: string, at: number): string | null {
+  if (ledger.auditCount < AUDIT_CAP) {
+    ledger.auditCount++
+    return line
+  }
+  if (!ledger.auditCapped) {
+    ledger.auditCapped = true
+    return `${new Date(at).toISOString()} | discipline | - | audit cap | further lines counted only`
+  }
+  return null
+}
+
+const openUnitStates = (board: Board, slot: TaskSlot): UnitStateName[] => slot.units.map(u => unitState(board, u, slot.taskId))
+type UnitStateName = ReturnType<typeof unitState>
+
+/**
+ * What one board write changed in the delivery records (0.19.0): the state changes and spent remediation
+ * budgets are queued for the next answer (D1, D2, F2), a task whose last running unit ended is marked for a
+ * progress line (D4), and the audit file gets the delivery lines (state, mode, budget spent or renewed after
+ * a user turn, and B2's close below the mode's state). Runs after the write; never throws into it.
+ */
+async function noteDelivery(
+  $: EngineInterface,
+  before: Board,
+  after: Board,
+  changes: StateChange[],
+  remediation: Array<{ taskId: string; findingId: string }>,
+  at: number,
+): Promise<void> {
+  const iso = new Date(at).toISOString()
+  const lines: string[] = []
+  for (const c of changes) {
+    pendingChanges.push(c)
+    progressDue.add(c.taskId)
+    lines.push(`${iso} | delivery | ${c.taskId} | ${c.from} → ${c.to}`)
+  }
+  for (const r of remediation) pendingRemediation.push(`finding ${r.findingId}: its remediation budget is spent; record its decision (isolate, defer or escalate)`)
+  for (const slot of taskSlots(after)) {
+    const d = slot.delivery
+    if (d === undefined) continue
+    const was = slotOf(before, slot.taskId)
+    const wd = was?.delivery
+    if (slot.status === 'closed') {
+      if (was !== null && was.status !== 'closed' && !atLeast(d.state, requiredState(d.mode))) {
+        lines.push(`${iso} | delivery | ${slot.taskId} | closed at ${d.state}: ${d.shortfall?.reason ?? '-'}`)
+      }
+      continue
+    }
+    if (was !== null && wd !== undefined) {
+      if (wd.mode !== d.mode) lines.push(`${iso} | delivery | ${slot.taskId} | mode ${wd.mode} → ${d.mode}`)
+      const ran = openUnitStates(before, was).includes('running')
+      if (ran && !openUnitStates(after, slot).includes('running')) progressDue.add(slot.taskId)
+    }
+    for (const name of BUDGET_NAMES) {
+      const had = wd?.exhausted?.[name]
+      const has = d.exhausted?.[name]
+      if (had === undefined && has !== undefined) lines.push(`${iso} | delivery | ${slot.taskId} | budget ${name} spent | ${d.used[name]}/${limitOf(d.mode, budgetScaleNow, name, d.grants)}`)
+      else if (had !== undefined && has === undefined) lines.push(`${iso} | delivery | ${slot.taskId} | renewed ${name} after user turn`)
+    }
+  }
+  for (const line of lines) await auditLine($, cappedAudit(line, at))
 }
 
 /** The settlements made outside an AgentBoard answer (a completion, a spawn): told on the next board answer. */
@@ -702,6 +837,7 @@ function spawnRequest(e: SpawnFields, models: WorkerModels): SpawnRequest {
     resumeOf: e.resume?.agentId ?? null,
     nested: e.parentAgentId !== undefined,
     models,
+    budgetScale: budgetScaleNow,
   }
 }
 
@@ -870,6 +1006,40 @@ async function taskCwd($: EngineInterface): Promise<string | null> {
     const trim = (p: string) => (p.length > 1 ? p.replace(/[\\/]+$/, '') : p)
     return trim(repo) === trim(root) ? null : repo
   })
+}
+
+/**
+ * AS2: the unit a main-loop spawn would run in the background and the other units that can start meanwhile,
+ * or null: the covering unit's `check` is integration or full and another unit is ready now. An error in
+ * the check gives null (the spawn goes on in the foreground).
+ */
+async function asyncCheck($: EngineInterface, e: Pick<AgentSpawnInput, 'name' | 'description'>): Promise<AsyncNote | null> {
+  return failOpen(async () => {
+    const board = await read($, boardAtom)
+    const u = coveringUnit(board, { name: e.name, description: e.description })
+    if (u === null || (u.check !== 'integration' && u.check !== 'full')) return null
+    const others = readyUnits(board).filter(id => id !== u.id)
+    return others.length > 0 ? { unit: u.id, others } : null
+  })
+}
+
+const ASYNC_NOTES_MAX = 50
+
+/** Keeps the AS2 note for the Agent tool call `toolUseId` (the Agent hook tells it once, then drops it). */
+function rememberAsync(toolUseId: string | undefined, note: AsyncNote): void {
+  const key = toolUseId ?? ''
+  asyncNotes.delete(key)
+  asyncNotes.set(key, note)
+  while (asyncNotes.size > ASYNC_NOTES_MAX) asyncNotes.delete(asyncNotes.keys().next().value as string)
+}
+
+/** The AS2 line for the Agent call `toolUseId`, once; null when its spawn was not rewritten. */
+function takeAsyncLine(toolUseId: string | undefined): string | null {
+  const key = toolUseId ?? ''
+  const note = asyncNotes.get(key)
+  if (note === undefined) return null
+  asyncNotes.delete(key)
+  return `Flowestra: unit ${note.unit} runs in the background so units ${note.others.join(', ')} can start; you are told when it ends.`
 }
 
 /**
@@ -1141,6 +1311,7 @@ async function stateInputOf($: EngineInterface, board: Board, slot: TaskSlot, pl
     unitStates,
     latestEntries,
     recentEntries: entries.slice(0, 5).map(e => e.path),
+    budgetScale: budgetScaleNow,
   }
 }
 
@@ -1523,10 +1694,79 @@ async function otherSessionLine($: EngineInterface, board: Board, at: number): P
   })
 }
 
+/** The progress line of task `taskId` (D4), or null when it has no delivery or is closed. */
+function progressOf(board: Board, taskId: string): string | null {
+  const slot = slotOf(board, taskId)
+  if (slot === null || slot.delivery === undefined || slot.status === 'closed') return null
+  const states = slot.units.map(u => ({ u, st: unitState(board, u, taskId) }))
+  const findings = (slot.findings ?? []).filter(f => f.class === 'blocking' && (f.state === 'open' || f.state === 'unresolved')).map(f => f.id)
+  const held = states.filter(x => x.st !== 'done' && blockingFindingFor(board, x.u, taskId) !== null).map(x => x.u.id)
+  return progressLine({
+    task: taskId,
+    done: states.filter(x => x.st === 'done').length,
+    total: slot.units.length,
+    running: states.filter(x => x.st === 'running').map(x => x.u.id),
+    blockers: [...findings, ...held],
+    missing: leftToDeliver(board, taskId),
+  })
+}
+
+/** What the task still needs for its mode's state (deliveryReport names the next state's needs, so nothing once the mode's state holds). */
+function leftToDeliver(board: Board, taskId: string): string[] {
+  const r = deliveryReport(board, taskId)
+  return atLeast(r.state, r.required) ? [] : r.missing
+}
+
+/**
+ * The delivery answer lines (0.19.0), in order: D1 every state change since the last answer, D2 the
+ * mode's state reached (a runnable line), D3 a budget spent (once per `exhausted` time), D4 the progress
+ * of the active task when its state changed or its last running unit ended. The queues are taken here.
+ */
+function deliveryLines(after: Board): string[] {
+  const changes = pendingChanges
+  pendingChanges = []
+  const due = progressDue
+  progressDue = new Set()
+  const out: string[] = []
+  for (const c of changes) out.push(`delivery ${c.taskId}: ${c.from} → ${c.to}${c.selfDeclared ? ' (self-declared check)' : ''}`)
+  for (const c of changes) {
+    const d = slotOf(after, c.taskId)?.delivery
+    if (d === undefined) continue
+    const required = requiredState(d.mode)
+    if (atLeast(c.to, required) && !atLeast(c.from, required)) {
+      out.push(`runnable: task ${c.taskId} is ${c.to}, what ${d.mode} mode needs; tell the user, with its run instructions and limits`)
+    }
+  }
+  for (const slot of taskSlots(after)) {
+    const d = slot.delivery
+    if (d === undefined || slot.status === 'closed') continue
+    for (const name of BUDGET_NAMES) {
+      const key = `${slot.taskId}:${name}`
+      const at = d.exhausted?.[name]
+      if (at === undefined) {
+        budgetTold.delete(key)
+        continue
+      }
+      if (budgetTold.get(key) === at) continue
+      budgetTold.set(key, at)
+      out.push(
+        `budget ${name} spent in task ${slot.taskId} (${d.used[name]}/${limitOf(d.mode, budgetScaleNow, name, d.grants)}): decide to deliver, defer, isolate or escalate; it is renewed only by delivery renew after the user answers`,
+      )
+    }
+  }
+  // only the active task's progress is told: a parked task's is not what the orchestrator is working on
+  for (const id of due) {
+    const line = id === after.taskId ? progressOf(after, id) : null
+    if (line !== null) out.push(`progress: ${line}`)
+  }
+  return out
+}
+
 /**
  * The answer lines after the summary (3.8), in this order, each only when non-empty: R1 units that were
- * blocked and are ready now, O1 a changed objective, F1 findings that became unresolved, N1 what the guard
- * noticed since the last board update (its counters reset here). Never throws: a failure leaves a line out.
+ * blocked and are ready now, O1 a changed objective, F1 findings that became unresolved, F2 remediation
+ * budgets spent, D1-D4 the delivery lines (deliveryLines), N1 what the guard noticed since the last board
+ * update (its counters reset here). Never throws: a failure leaves a line out.
  */
 function answerLines(change: BoardUpdate, before: Board, after: Board, settled: Settled): string[] {
   const out: string[] = []
@@ -1557,6 +1797,17 @@ function answerLines(change: BoardUpdate, before: Board, after: Board, settled: 
     pendingSettled = []
   } catch {
     // no finding lines
+  }
+  try {
+    out.push(...pendingRemediation) // F2
+    pendingRemediation = []
+  } catch {
+    // no remediation lines
+  }
+  try {
+    out.push(...deliveryLines(after)) // D1 state, D2 runnable, D3 budget, D4 progress
+  } catch {
+    // no delivery lines
   }
   try {
     const seen = takeNoticed()
@@ -1607,7 +1858,7 @@ async function boardToolUpdate($: EngineInterface, change: BoardUpdate, line: st
   const sentKey = applied.taskId ?? before.taskId ?? ''
   const settled = await changeAndSettle(
     $,
-    b => applyBoardSent(applyBoardUpdate(resumed !== null && slotOf(b, resumed.taskId) === null ? openTask(b, resumed, at) : b, applied, at), sentKey, chars),
+    b => applyBoardSent(applyBoardUpdate(resumed !== null && slotOf(b, resumed.taskId) === null ? openTask(b, resumed, at) : b, applied, at, deliveryModeNow), sentKey, chars),
     at,
   )
   const after = await read($, boardAtom)
@@ -1655,6 +1906,8 @@ async function onSpawn($: EngineInterface, seen: SpawnSeen): Promise<void> {
         briefHash: seen.briefHash ?? null,
       },
       at,
+      deliveryModeNow,
+      budgetScaleNow,
     ),
     at,
   ))
@@ -1745,6 +1998,7 @@ async function onToolEndDetail($: EngineInterface, agentId: string | undefined, 
 async function onClear($: EngineInterface): Promise<void> {
   announced = new Map()
   pendingSettled = []
+  resetDelivery()
   const at = await now($)
   await resetBoardQueued($, at)
   await touchNow($, at)
@@ -1919,6 +2173,21 @@ function withLines(result: ToolCallResult, lines: string[]): ToolCallResult {
   return { ...result, context: [...(result.context ?? []), ...lines] } as ToolCallResult
 }
 
+/** The delivery task of a call for the guard: its id, mode, whether it is implemented and the two budgets; null when the task has no delivery or is closed. */
+function callTaskOf(board: Board, taskId: string | null): CallTask | null {
+  if (taskId === null) return null
+  const slot = slotOf(board, taskId)
+  const d = slot?.delivery
+  if (!slot || !d || slot.status === 'closed') return null
+  return {
+    id: taskId,
+    mode: d.mode,
+    implemented: atLeast(d.state, 'implemented'),
+    expensive: { used: d.used.expensive, limit: limitOf(d.mode, budgetScaleNow, 'expensive', d.grants) },
+    blocking: { used: d.used.blocking, limit: limitOf(d.mode, budgetScaleNow, 'blocking', d.grants) },
+  }
+}
+
 /**
  * The tool-call guard around a call (B1, P1, P2, M1-M6, P3, C3): beforeCall may deny the call; afterCall
  * records it, may add context lines and, for a read-only MCP transport, timeout or conflict failure, asks
@@ -1938,8 +2207,16 @@ async function guardedCall($: EngineInterface, e: ToolCallInput, next: Next<'too
       const box = board.agents[e.agentId]
       const root = box ? rootOf(board, box) : null
       if (root) call.budget = unitBudgetState(board, root.key, start)
+      const known = spawnCwds.get(e.agentId)
+      if (known !== undefined) call.cwd = known
+      const task = callTaskOf(board, box ? (box.taskId ?? board.taskId) : board.taskId)
+      if (task !== null) call.task = task
     } else {
       call.readyAtStart = readyUnits(board)
+      const cwd = await failOpen(() => $.session.cwd())
+      if (typeof cwd === 'string' && cwd !== '') call.cwd = cwd
+      const task = callTaskOf(board, board.taskId)
+      if (task !== null) call.task = task
     }
     hold = beforeCall(ledger, call, start)
   } catch {
@@ -1951,6 +2228,9 @@ async function guardedCall($: EngineInterface, e: ToolCallInput, next: Next<'too
       if (hold.kind === 'budget') noticed.budget += 1
       else if (hold.kind === 'poll') noticed.poll += 1
       else if (hold.kind === 'rerun') noticed.rerun += 1
+      else if (hold.kind === 'expensive') noticed.expensive += 1
+      else if (hold.kind === 'invalidate') noticed.invalidate += 1
+      else if (hold.kind === 'async') noticed.async += 1
     } catch {
       // counters only
     }
@@ -1986,6 +2266,12 @@ async function guardedCall($: EngineInterface, e: ToolCallInput, next: Next<'too
         }
         await auditLine($, done.audit)
         if (done.context !== null) lines.push(done.context)
+        // 0.19.0: the call's effects on its task's counters (source write, expensive or blocking start), one write
+        const taskId = call.task?.id
+        if (taskId !== undefined && (done.sourceWrite === true || (done.started !== undefined && done.started !== null))) {
+          const bump = { ...(done.sourceWrite === true ? { writes: 1 } : {}), ...(done.started === 'expensive' ? { expensive: 1 } : {}), ...(done.started === 'blocking' ? { blocking: 1 } : {}) }
+          keepSettled(await changeAndSettle($, b => bumpDelivery(b, taskId, bump, end, budgetScaleNow), end))
+        }
         break
       }
     } catch {
@@ -1999,6 +2285,44 @@ async function guardedCall($: EngineInterface, e: ToolCallInput, next: Next<'too
   return withLines(latest, lines)
 }
 
+// ---------------------------------------------------------------- compaction (0.19.0)
+
+/** What the summarizer is told to keep, added to any instructions the compaction already has. */
+const COMPACT_INSTRUCTION = 'Keep Flowestra task ids, unit ids and finding ids exactly as written.'
+
+/** The text of the state message after a compaction, from the board's active task; '' when no task is open. */
+async function compactionOf($: EngineInterface, board: Board): Promise<string> {
+  if (board.taskId === null) return ''
+  const taskId = board.taskId
+  const slot = slotOf(board, taskId)
+  if (slot === null) return ''
+  const d = slot.delivery
+  const mode = d?.mode ?? deliveryModeNow
+  const report = deliveryReport(board, taskId)
+  const states = slot.units.map(u => ({ id: u.id, st: unitState(board, u, taskId) }))
+  const ids = (st: string): string[] => states.filter(x => x.st === st).map(x => x.id)
+  const path = await failOpen(async () => {
+    const place = await placeOf($, slot)
+    return stateMdPath(place.root, place.key, taskId)
+  })
+  return compactionText({
+    task: taskId,
+    phase: slot.phase ?? 'unset',
+    mode,
+    state: d?.state ?? report.state,
+    required: requiredState(mode),
+    missing: leftToDeliver(board, taskId),
+    units: { done: ids('done'), running: ids('running'), ready: readyUnits(board, taskId), blocked: ids('blocked') },
+    findings: (slot.findings ?? []).filter(f => f.state === 'open' || f.state === 'unresolved').map(f => ({ id: f.id, class: f.class, ...(f.cause ? { cause: f.cause } : {}), ...(f.decision ? { decision: f.decision } : {}) })),
+    ...(d ? { budgets: Object.fromEntries(BUDGET_NAMES.map(n => [n, { used: d.used[n], limit: limitOf(d.mode, budgetScaleNow, n, d.grants) }])) } : {}),
+    ...(typeof slot.objective === 'string' && slot.objective !== '' ? { objective: slot.objective } : {}),
+    others: taskSlots(board)
+      .filter(t => t.status === 'open' && t.taskId !== taskId)
+      .map(t => ({ task: t.taskId, phase: t.phase ?? 'unset', state: t.delivery?.state ?? 'none' })),
+    ...(path ? { stateMdPath: path } : {}),
+  })
+}
+
 // ---------------------------------------------------------------- hooks
 
 export const register: Register = (on, options) => {
@@ -2009,6 +2333,8 @@ export const register: Register = (on, options) => {
   policyNow = policy
   commNow = communicationMode(options)
   nestedDepthNow = nestedDepthOf(options)
+  deliveryModeNow = deliveryModeOf(options)
+  budgetScaleNow = budgetScaleOf(options)
   on('session.start', async ($, e, next) => {
     // the gate's health clears each time the mod loads (C2), never on /clear
     gateMirror = emptyHealth(0)
@@ -2092,8 +2418,12 @@ export const register: Register = (on, options) => {
     // 0.18.0: units that became startable, told once, after a main-loop Agent call
     try {
       if (e.agentId === undefined && started.deny === undefined && started.isError !== true) {
+        const lines: string[] = []
+        const background = takeAsyncLine(typeof e.tool_use_id === 'string' ? e.tool_use_id : undefined)
+        if (background !== null) lines.push(background)
         const ready = await readyContext($)
-        if (ready !== null) return { ...started, context: [...(started.context ?? []), ready] }
+        if (ready !== null) lines.push(ready)
+        if (lines.length > 0) return { ...started, context: [...(started.context ?? []), ...lines] }
       }
     } catch {
       // no ready line; the call's own result stands
@@ -2211,13 +2541,26 @@ export const register: Register = (on, options) => {
     // brief and, for a delegating unit or a nested child that may delegate, the lead type
     const cwd = unit !== null && e.cwd === undefined && e.resume === undefined ? await taskCwd($) : null
     const prompt = plan.block !== null ? `${plan.block}\n\n${inlined?.prompt ?? e.prompt}` : (inlined?.prompt ?? null)
+    // AS2 (0.19.0): a main-loop integration or full check unit that starts while other units are ready runs in the background
+    const background = mark === null && e.parentAgentId === undefined && e.background === false && !e.fork && e.resume === undefined ? await asyncCheck($, e) : null
     const sent =
-      prompt === null && cwd === null && plan.lead === null
+      prompt === null && cwd === null && plan.lead === null && background === null
         ? e
-        : { ...e, ...(prompt !== null ? { prompt } : {}), ...(cwd !== null ? { cwd } : {}), ...(plan.lead !== null ? { subagentType: plan.lead } : {}) }
+        : {
+            ...e,
+            ...(prompt !== null ? { prompt } : {}),
+            ...(cwd !== null ? { cwd } : {}),
+            ...(plan.lead !== null ? { subagentType: plan.lead } : {}),
+            ...(background !== null ? { background: true } : {}),
+          }
     const result = await next(sent)
     const started = 'deny' in result && result.deny !== undefined ? null : result
     const agentId = started !== null && typeof started.agentId === 'string' ? started.agentId : ''
+    if (started !== null && background !== null) rememberAsync(e.tool_use_id, background)
+    if (started !== null && agentId !== '') {
+      const ranIn = sent.cwd ?? e.cwd ?? (await failOpen(() => $.session.cwd()))
+      if (typeof ranIn === 'string' && ranIn !== '') rememberCwd(agentId, ranIn)
+    }
     try {
       if (started !== null && agentId !== '') {
         await onSpawn($, {
@@ -2337,6 +2680,39 @@ export const register: Register = (on, options) => {
     return done
   })
 
+  // A composer or bridge prompt is a user turn (0.19.0): the board remembers when, for the rules that need
+  // one (renewals, reopening, a shortfall's excuse). Observe only: next's answer is returned untouched.
+  on('prompt.submit', async ($, e, next) => {
+    const answered = await next(e)
+    try {
+      const kind = e.origin?.kind
+      if ((kind === 'composer' || kind === 'bridge') && e.command === undefined && e.isMeta !== true && !('drop' in answered && answered.drop !== undefined)) {
+        const at = await now($)
+        await changeBoard($, b => ({ ...b, userTurnAt: at }), at)
+      }
+    } catch {
+      // the turn is not recorded; the prompt goes on
+    }
+    return answered
+  }).catch(($, e, next) => next(e))
+
+  // A compaction of the main conversation (0.19.0): the summarizer is told to keep the ids, and the board's
+  // state goes in as a message right after the summary. Any other loop, and a precompute, pass untouched.
+  on('session.compact', async ($, e, next) => {
+    if (e.agentId !== undefined || e.trigger === 'precompute') return next(e)
+    const told = { ...e, instructions: [e.instructions, COMPACT_INSTRUCTION].filter(Boolean).join('\n\n') }
+    const compacted = await next(told)
+    try {
+      if (compacted.skip !== undefined || !Array.isArray(compacted.messages) || compacted.messages.length === 0) return compacted
+      const text = await compactionOf($, await read($, boardAtom))
+      if (text === '') return compacted
+      const [summary, ...rest] = compacted.messages
+      return { ...compacted, messages: [summary!, { role: 'user' as const, text, toolUses: [] }, ...rest] }
+    } catch {
+      return compacted
+    }
+  }).catch(($, e, next) => next(e)) // a hook that failed: the compaction goes on as the engine makes it
+
   on('ui.close', async ($, e, next) => {
     const closed = await next(e)
     try {
@@ -2368,7 +2744,7 @@ export const register: Register = (on, options) => {
   on('prompt.compose', async ($, e, next) => {
     const composed = await next(e)
     if (!wantsBoardSection(e.traits)) return composed
-    return { sections: withFlowestraSections(composed.sections, mode, modelsNote(models), commNow) }
+    return { sections: withFlowestraSections(composed.sections, mode, modelsNote(models), commNow, deliveryModeNow) }
   })
 
   // The pane. On the terminal the flow diagram is the surface module, keyed
@@ -2377,7 +2753,7 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'Pane', requestId: 'flowestra' }, async ($, e) => {
     let injected: Injected[]
     try {
-      injected = injectedParts(mode, modelsNote(models), commNow)
+      injected = injectedParts(mode, modelsNote(models), commNow, deliveryModeNow)
     } catch {
       injected = []
     }
