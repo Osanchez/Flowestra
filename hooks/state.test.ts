@@ -22,6 +22,7 @@ import {
   applyTurnStart,
   bumpDelivery,
   deliveryReport,
+  markVerified,
   newDelivery,
   settleDelivery,
   auditIssue,
@@ -3525,4 +3526,26 @@ test('B8: an isolated pre-existing blocking finding with limits naming it reache
   const b = fin(dtd([sw('W', { check: 'targeted', proves: ['build', 'critical'] })], { run: 'go', limits: 'f1 stays broken' }, { findings: [f] }), 'W')
   expect(reportOf(b).state).toBe('safe-to-run')
   expect(reportOf({ ...b, delivery: { ...b.delivery!, limits: 'something' } })).toMatchObject({ state: 'buildable', missing: ['limits naming f1'] })
+})
+
+test('delivery: a verified no-tier proof is not self-declared; stale or unverified ones are', () => {
+  const mkSelf = () => fin(dtd([sw('I'), unit('B', [], null), unit('C', [], null)].map(u => (u.id === 'I' ? u : { ...u, check: 'targeted' as const, proves: [u.id === 'B' ? ('build' as const) : ('critical' as const)] })), READY), 'I', 'B', 'C')
+  const self = mkSelf()
+  expect(reportOf(self).selfDeclared).toBe(true)
+  const v = (x: Board, verified: Record<string, number>) => ({ ...x, delivery: { ...x.delivery!, verified } as Delivery })
+  expect(reportOf(v(self, { B: 0, C: 0 }))).toMatchObject({ state: 'safe-to-run', selfDeclared: false })
+  expect(reportOf(v(self, { B: 0 })).selfDeclared).toBe(true)
+  const moved = { ...v(self, { B: 0, C: 0 }), delivery: { ...v(self, { B: 0, C: 0 }).delivery!, writes: 2, ends: { I: 2, B: 2, C: 2 } } }
+  expect(reportOf(moved).selfDeclared).toBe(true)
+})
+
+test('markVerified: active task, parked task, and a task with no delivery', () => {
+  const b = dtd([sw('I')], READY)
+  const a = markVerified({ ...b, delivery: { ...b.delivery!, writes: 4 } }, 't1', 'B')
+  expect((a.delivery as Delivery & { verified?: Record<string, number> }).verified).toEqual({ B: 4 })
+  const parked = { ...b, taskId: 'other', units: [], delivery: undefined, parked: [{ taskId: 't1', units: b.units, delivery: { ...b.delivery!, writes: 7 } }] } as unknown as Board
+  const p = markVerified(parked, 't1', 'C')
+  expect((p.parked![0]!.delivery as Delivery & { verified?: Record<string, number> }).verified).toEqual({ C: 7 })
+  const none = { ...b, delivery: undefined }
+  expect(markVerified(none, 't1', 'B')).toBe(none)
 })

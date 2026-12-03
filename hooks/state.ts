@@ -1836,6 +1836,14 @@ function mapDelivery(board: Board, taskId: string | null, fn: (d: Delivery) => D
   return { ...board, parked: parked.map((s, k) => (k === i ? { ...s, delivery: fn(d) } : s)) }
 }
 
+/** Records that the no-tier unit's own run was verified at the task's current `delivery.writes`; unchanged when the task has no delivery. */
+export function markVerified(board: Board, taskId: string, unitId: string): Board {
+  return mapDelivery(board, taskId, d => {
+    const x = d as Delivery & { verified?: Record<string, number> }
+    return { ...x, verified: { ...x.verified, [unitId]: d.writes } } as Delivery
+  })
+}
+
 export function newDelivery(mode: DeliveryMode, now: number): Delivery {
   return {
     mode,
@@ -1945,7 +1953,8 @@ function proofUnits(board: Board, taskId: string | null, units: readonly Unit[],
   const out: ProofUnit[] = []
   for (const u of units) {
     if (!u.check || !u.proves?.includes(p)) continue
-    const tierless = unitTier(u) === null
+    // a no-tier proof is self-declared unless the orchestrator's own run of it was verified at the current writes
+    const tierless = unitTier(u) === null && (d as Delivery & { verified?: Record<string, number> }).verified?.[u.id] !== d.writes
     if (!finishedOk(board, taskId, u)) continue
     const end = d.ends?.[u.id] ?? board.unitRuns?.[unitKey(taskId, u.id)]?.writesEnd
     out.push({ unit: u, tierless, fresh: end === d.writes })
