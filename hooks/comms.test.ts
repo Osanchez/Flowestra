@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { DISCIPLINE_CHECKS, DISCIPLINE_COMM, DISCIPLINE_FINDINGS, communicationMode, disciplineSection, nestedDepthOf } from './comms'
+import { DISCIPLINE_CHECKS, DISCIPLINE_COMM, DISCIPLINE_DELIVERY, DISCIPLINE_FINDINGS, DISCIPLINE_PROGRESS, communicationMode, disciplineSection, nestedDepthOf } from './comms'
 
 describe('communicationMode', () => {
   test('accepts the three modes, anything else is concise', () => {
@@ -47,5 +47,33 @@ describe('disciplineSection', () => {
     expect(DISCIPLINE_COMM.verbose).toBe(
       'Communication (verbose): explain progress and reasoning as you go. Never shorten critical errors, safety information or unresolved correctness concerns.',
     )
+  })
+})
+
+describe('disciplineSection with a delivery mode', () => {
+  const modes = ['experimental', 'standard', 'production'] as const
+  for (const d of modes) {
+    for (const c of ['concise', 'normal', 'verbose'] as const) {
+      test(`${d} x ${c}: D1 + delivery text + D3, D5 only in concise`, () => {
+        const s = disciplineSection(c, d)
+        expect(s.id).toBe('flowestra:discipline')
+        expect(s.text).toBe(
+          `${DISCIPLINE_FINDINGS}\n\n${DISCIPLINE_DELIVERY[d]}\n\n${DISCIPLINE_COMM[c]}${c === 'concise' ? DISCIPLINE_PROGRESS : ''}`,
+        )
+        expect(s.text.includes('Routine progress is four items')).toBe(c === 'concise')
+        expect(s.text.includes(DISCIPLINE_CHECKS)).toBe(false)
+        expect(s.text.includes('check targeted, proves build and critical')).toBe(d !== 'production')
+      })
+    }
+  }
+  test('verbatim texts', () => {
+    expect(DISCIPLINE_DELIVERY.production).toBe(
+      "Delivery (production): build the whole approved spec, then validate at integration boundaries. Done means production-ready: validated plus an accepted release check, the repository's release gates, documentation, performance and the reviews the risk justifies. Run long checks in the background while independent units go on. A spent budget ends in a decision (deliver, defer, isolate or escalate), never in more research.",
+    )
+    expect(DISCIPLINE_DELIVERY.experimental).toContain('Done means safe-to-run: built, critical correctness and safety checks accepted, run instructions with their feature flags and the limits left recorded; no production-level validation unless the user raises the mode. A writing unit')
+    expect(DISCIPLINE_DELIVERY.standard).toContain('Done means validated: safe-to-run plus accepted integration and regression checks, with material defects fixed; no production-level validation')
+  })
+  test('no delivery is the 0.18.0 text', () => {
+    expect(disciplineSection('concise', undefined).text).toBe(disciplineSection('concise').text)
   })
 })

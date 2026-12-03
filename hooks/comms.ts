@@ -4,6 +4,9 @@
 import type { PluginOptions, PromptComposeSection } from 'claude-code'
 import type { CommMode } from '../types'
 
+/** Local until types/index.d.ts carries it (another unit adds DeliveryMode). */
+export type DeliveryMode = 'experimental' | 'standard' | 'production'
+
 export type { Budget, CheckScope, CommMode, Delegate, Investigate } from '../types'
 
 /** The `communication` setting; anything but `normal` or `verbose` is `concise`. */
@@ -31,10 +34,32 @@ export const DISCIPLINE_COMM: Record<CommMode, string> = {
   verbose: `Communication (verbose): explain progress and reasoning as you go. ${NEVER_SHORTEN}`,
 }
 
-export function disciplineSection(comm: CommMode): PromptComposeSection {
+const DELIVERY_COMMON = 'build the whole approved spec, then validate at integration boundaries.'
+const DELIVERY_TAIL =
+  'Run long checks in the background while independent units go on. A spent budget ends in a decision (deliver, defer, isolate or escalate), never in more research.'
+const DELIVERY_NO_PROD = 'no production-level validation unless the user raises the mode.'
+const DELIVERY_ONE_UNIT = 'A writing unit can carry its own check (check targeted, proves build and critical) to reach safe-to-run.'
+
+export const DISCIPLINE_DELIVERY: Record<DeliveryMode, string> = {
+  experimental: `Delivery (experimental): ${DELIVERY_COMMON} Done means safe-to-run: built, critical correctness and safety checks accepted, run instructions with their feature flags and the limits left recorded; ${DELIVERY_NO_PROD} ${DELIVERY_ONE_UNIT} ${DELIVERY_TAIL}`,
+  standard: `Delivery (standard): ${DELIVERY_COMMON} Done means validated: safe-to-run plus accepted integration and regression checks, with material defects fixed; ${DELIVERY_NO_PROD} ${DELIVERY_ONE_UNIT} ${DELIVERY_TAIL}`,
+  production: `Delivery (production): ${DELIVERY_COMMON} Done means production-ready: validated plus an accepted release check, the repository's release gates, documentation, performance and the reviews the risk justifies. ${DELIVERY_TAIL}`,
+}
+
+export const DISCIPLINE_PROGRESS =
+  ' Routine progress is four items: done, running, blockers, left before delivery (the board answer\'s progress line).'
+
+export function disciplineSection(comm: CommMode, delivery?: DeliveryMode): PromptComposeSection {
+  if (!delivery) {
+    return {
+      id: 'flowestra:discipline',
+      text: `${DISCIPLINE_FINDINGS}\n\n${DISCIPLINE_CHECKS}\n\n${DISCIPLINE_COMM[comm]}`,
+      scope: 'session',
+    }
+  }
   return {
     id: 'flowestra:discipline',
-    text: `${DISCIPLINE_FINDINGS}\n\n${DISCIPLINE_CHECKS}\n\n${DISCIPLINE_COMM[comm]}`,
+    text: `${DISCIPLINE_FINDINGS}\n\n${DISCIPLINE_DELIVERY[delivery]}\n\n${DISCIPLINE_COMM[comm]}${comm === 'concise' ? DISCIPLINE_PROGRESS : ''}`,
     scope: 'session',
   }
 }
