@@ -3287,3 +3287,45 @@ test('0.19.0 (B6): a Blocking: pass counts the blocking budget only', async ($, 
   expect(boardOf(w).delivery?.used.blocking).toBe(1)
   expect(boardOf(w).delivery?.used.expensive).toBe(0)
 })
+
+test('0.19.0: a compacted summary that carries the engine handle is rebuilt without it, with the state appended', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  on('session.compact', () => ({ messages: [{ role: 'user', text: 'SUMMARY', toolUses: [], handle: 'h-1' }, { role: 'assistant', text: 'kept', toolUses: [], handle: 'h-2' }] }))
+  await start($)
+  await lightTask($, w)
+  const r: any = await $.session.compact({ trigger: 'manual', messages: [MSG] } as any)
+  expect(r.messages).toHaveLength(2)
+  expect(r.messages[0].handle).toBeUndefined()
+  expect(r.messages[0].text).toContain('SUMMARY\n\nFlowestra state after compaction')
+  expect(r.messages[1].handle).toBe('h-2')
+})
+
+test('0.19.0: a resume keeps the folder recorded at its first spawn', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await lightTask($, w)
+  await spawn($, 'Write it', { name: 'w', cwd: '/work/other' })
+  await spawn($, 'Write it', { name: 'w', resume: { agentId: 'agent-write' } })
+  const build = { tool: 'Bash', command: 'npm run build', description: 'Build, expect it to pass', agentId: 'agent-write' }
+  await $.tool.call(build as any)
+  const again: any = await $.tool.call(build as any)
+  expect(again.deny).toContain('no source file has changed since') // still keyed to /work/other
+})
+
+test('0.19.0: the runnable line is told once per task, though the state drops and returns', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await lightTask($, w)
+  const first = await deliverLight($, w)
+  expect(first.result).toContain('runnable: task task-1')
+  const dropped: any = await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, findings: [{ id: 'b1', class: 'blocking', note: 'broken', blocks: ['w'] }] } as any)
+  expect(dropped.result).toContain('delivery task-1: safe-to-run → ')
+  expect(boardOf(w).delivery?.state).not.toBe('safe-to-run')
+  const back: any = await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, findings: [{ id: 'b1', class: 'blocking', note: 'broken', blocks: ['w'], state: 'resolved' }] } as any)
+  expect(boardOf(w).delivery?.state).toBe('safe-to-run')
+  expect(back.result).toContain('→ safe-to-run')
+  expect(back.result).not.toContain('runnable:')
+})

@@ -467,7 +467,7 @@ export const afterCall = (ledger: CallLedger, call: CallInfo, result: CallResult
   const cls0 = call.tool === 'Bash' ? commandClass(cmd0) : null
   const wasLong = call.tool === 'Bash' && measuredLong(ledger, call, cmd0) // before this run replaces its record
   if (call.tool === 'Edit' || call.tool === 'Write' || call.tool === 'NotebookEdit') {
-    if (!result.isError) {
+    if (!result.isError && !result.denied) {
       ledger.writes++
       const p = writePath(call)
       if (p && !DOC_PATH.test(p)) sourceWrite = true

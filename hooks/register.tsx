@@ -371,6 +371,7 @@ let pendingChanges: StateChange[] = []
 let pendingRemediation: string[] = []
 let progressDue = new Set<string>()
 let budgetTold = new Map<string, number>()
+let runnableTold = new Set<string>() // D2: tasks whose runnable line was told (once per task)
 
 function resetDelivery(): void {
   asyncNotes = new Map()
@@ -378,6 +379,7 @@ function resetDelivery(): void {
   pendingRemediation = []
   progressDue = new Set()
   budgetTold = new Map()
+  runnableTold = new Set()
 }
 
 function resetDiscipline(): void {
@@ -1733,7 +1735,8 @@ function deliveryLines(after: Board): string[] {
     const d = slotOf(after, c.taskId)?.delivery
     if (d === undefined) continue
     const required = requiredState(d.mode)
-    if (atLeast(c.to, required) && !atLeast(c.from, required)) {
+    if (atLeast(c.to, required) && !atLeast(c.from, required) && !runnableTold.has(c.taskId)) {
+      runnableTold.add(c.taskId)
       out.push(`runnable: task ${c.taskId} is ${c.to}, what ${d.mode} mode needs; tell the user, with its run instructions and limits`)
     }
   }
@@ -2557,7 +2560,8 @@ export const register: Register = (on, options) => {
     const started = 'deny' in result && result.deny !== undefined ? null : result
     const agentId = started !== null && typeof started.agentId === 'string' ? started.agentId : ''
     if (started !== null && background !== null) rememberAsync(e.tool_use_id, background)
-    if (started !== null && agentId !== '') {
+    // a resume carries no cwd: the folder recorded at its first spawn stands
+    if (started !== null && agentId !== '' && !(e.resume !== undefined && spawnCwds.has(agentId))) {
       const ranIn = sent.cwd ?? e.cwd ?? (await failOpen(() => $.session.cwd()))
       if (typeof ranIn === 'string' && ranIn !== '') rememberCwd(agentId, ranIn)
     }
@@ -2709,7 +2713,9 @@ export const register: Register = (on, options) => {
       // B9: the state goes into the summary message's own text (the first message), never a message of its own
       const [summary, ...rest] = compacted.messages
       if (summary === undefined || typeof summary.text !== 'string') return compacted
-      return { ...compacted, messages: [{ ...summary, text: `${summary.text}\n\n${text}` }, ...rest] }
+      // a message with the engine's handle stands as the engine has it: the rewritten summary is built without it
+      const { handle: _handle, ...built } = summary
+      return { ...compacted, messages: [{ ...built, text: `${summary.text}\n\n${text}` }, ...rest] }
     } catch {
       return compacted
     }

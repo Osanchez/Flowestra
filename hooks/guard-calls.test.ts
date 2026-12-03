@@ -654,6 +654,19 @@ describe('X2 and source writes', () => {
     expect(run(l, 'touch b', S, {}, { isError: false, text: 'denied', isReadOnly: undefined, denied: true }).sourceWrite).toBe(false)
     expect(l.sourceWrites).toBe(1)
   })
+  test('a denied Edit, Write or NotebookEdit counts as no write', () => {
+    const l = newLedger()
+    const denied = { isError: false, text: 'denied', isReadOnly: undefined, denied: true }
+    for (const tool of ['Edit', 'Write', 'NotebookEdit']) {
+      const r = afterCall(l, { agent: 'main', tool, input: { file_path: '/a/b.ts' }, start: T0 }, denied, T0 + S)
+      expect(r.sourceWrite).toBe(false)
+    }
+    expect(l.writes).toBe(0)
+    expect(l.sourceWrites).toBe(0)
+    const ok = afterCall(l, { agent: 'main', tool: 'Edit', input: { file_path: '/a/b.ts' }, start: T0 }, { isError: false, text: 'x', isReadOnly: undefined }, T0 + S)
+    expect(ok.sourceWrite).toBe(true)
+    expect(l.writes).toBe(1)
+  })
 })
 
 describe('started', () => {
