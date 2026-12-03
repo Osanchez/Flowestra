@@ -127,7 +127,7 @@ import { BUDGET_NAMES, atLeast, budgetScaleOf, compactionText, deliveryModeOf, l
 import type { BudgetScale } from './delivery'
 import { assignmentBlock, missingSections } from './contract'
 import { failOpen, runCheck } from './guard'
-import { AUDIT_CAP, C3_CONTEXT, afterCall, beforeCall, checkReport, classifyMcp, commandClass, loadLedger, newLedger, parsePatterns, saveLedger, stableHash, treeFingerprint, verifiedRun } from './guard-calls'
+import { AUDIT_CAP, C3_CONTEXT, afterCall, beforeCall, checkReport, classifyMcp, commandClass, loadLedger, newLedger, parsePatterns, RERUN_MIN_MS, saveLedger, stableHash, treeFingerprint, verifiedRun } from './guard-calls'
 import type { BeforeResult, CallInfo, CallLedger, CallResult, CallTask, ExtraPatterns } from './guard-calls'
 import {
   GATE_SHAPE,
@@ -2274,9 +2274,10 @@ async function patternsOf($: EngineInterface, cwd: string): Promise<ExtraPattern
 /** The git tree fingerprint of a folder (C1); undefined on any failure, non-zero exit or truncation. */
 async function gitTree($: EngineInterface, cwd: string): Promise<string | undefined> {
   try {
+    const argvs = [['git', 'rev-parse', 'HEAD'], ['git', 'diff', 'HEAD', '--no-color', '--no-ext-diff'], ['git', 'ls-files', '-o', '--exclude-standard']]
+    const results = await Promise.all(argvs.map(argv => $.process.run(argv, { cwd, timeoutMs: 2000 })))
     const out: string[] = []
-    for (const argv of [['git', 'rev-parse', 'HEAD'], ['git', 'diff', 'HEAD', '--no-color', '--no-ext-diff'], ['git', 'ls-files', '-o', '--exclude-standard']]) {
-      const r = await $.process.run(argv, { cwd, timeoutMs: 3000 })
+    for (const r of results) {
       if (r.exitCode !== 0 || r.isStdoutTruncated === true || typeof r.stdout !== 'string') return undefined
       out.push(r.stdout)
     }
@@ -2296,7 +2297,7 @@ function wantsTree(call: CallInfo): boolean {
   if (cls === 'build' || cls === 'suite') return true
   if (ledger.entries.has(`x|${call.cwd}|${cmd}`)) return true
   const r = ledger.entries.get(`r|${call.agent}|${cmd}`) as { dur?: unknown } | undefined
-  return typeof r?.dur === 'number' && r.dur >= 60_000
+  return typeof r?.dur === 'number' && r.dur >= RERUN_MIN_MS
 }
 
 /** Saves the ledger to session state; a failure is ignored. */

@@ -3343,8 +3343,13 @@ test('0.19.0: the runnable line is told once per task, though the state drops an
 const BUILD = { tool: 'Bash', command: 'npm run build', description: 'Blocking: build, expect it to pass' } as any
 
 /** A stub for $.process.run: every git call is recorded; `diff` is what `git diff` prints, `fail` makes every call exit 128. */
-function gitStub(on: any, st: { diff: string; fail: boolean; runs: { argv: string[]; init: any }[] }): void {
-  on('process.run', (_: any, e: any) => {
+function gitStub(on: any, st: { diff: string; fail: boolean; runs: { argv: string[]; init: any }[]; peak?: number }): void {
+  let open = 0
+  on('process.run', async (_: any, e: any) => {
+    open += 1
+    st.peak = Math.max(st.peak ?? 0, open)
+    await new Promise(r => setTimeout(r, 5))
+    open -= 1
     st.runs.push({ argv: [...e.argv], init: e.init })
     if (st.fail) return { value: { exitCode: 128, stdout: '', stderr: 'not a git repository', isStdoutTruncated: false, isStderrTruncated: false } } as any
     const out = e.argv[1] === 'rev-parse' ? 'abc123\n' : e.argv[1] === 'diff' ? st.diff : ''
@@ -3368,7 +3373,8 @@ test('0.19.1: the git fingerprint is computed before and after a build or suite 
     'rev-parse HEAD', 'diff HEAD --no-color --no-ext-diff', 'ls-files -o --exclude-standard',
     'rev-parse HEAD', 'diff HEAD --no-color --no-ext-diff', 'ls-files -o --exclude-standard',
   ])
-  expect(st.runs[0]!.init).toMatchObject({ cwd: '/work/main', timeoutMs: 3000 })
+  expect(st.runs[0]!.init).toMatchObject({ cwd: '/work/main', timeoutMs: 2000 })
+  expect(st.peak).toBe(3) // the three git commands run together, not one after another
 })
 
 test('0.19.1: X2 releases a build rerun when the git fingerprint changed with no Edit, and holds it when it did not', async ($, on) => {
