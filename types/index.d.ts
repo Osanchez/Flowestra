@@ -75,16 +75,48 @@ export type Unit = {
   context: string[]          // up to 8 items the worker is given: an absolute path (optionally `#heading`) or `<task-id>:<unit-id>` (that unit's newest journal entry); [] when none
   // 0.18.0: present only when the call gave them
   check?: CheckScope; resource?: string[]; budget?: Budget; investigate?: Investigate; delegate?: Delegate
+  // 0.19.0: present only when the call gave them
+  proves?: Proof[]           // with check only
+  onPath?: OnPath
+  remedies?: string          // a finding id; tier units only
+  justify?: Justify          // tier units only
 }
 // ---- 0.18.0 execution discipline: all new fields optional; absent means the default
 export type CheckScope = 'targeted' | 'integration' | 'full'
 export type Budget = { minutes?: number; attempts?: number; tokens?: number }   // at least one present
 export type Investigate = { finding: string; question: string; value: string; stopWhen: string; criterion?: string }
 export type Delegate = { workers: number; depth?: number }                       // depth default 1
-export type FindingClass = 'blocking' | 'relevant' | 'deferred' | 'unverified'
+export type FindingClass = 'blocking' | 'correction' | 'relevant' | 'deferred' | 'unverified'
 export type FindingState = 'open' | 'resolved' | 'unresolved'
-export type Finding = { id: string; class: FindingClass; note: string; blocks: string[]; state: FindingState; at: number; settledBy?: string[] }   // at: epoch ms first recorded
-export type UnitRun = { firstAt: number; attempts: number; raises: number }      // attempts: fresh spawns and resumes (not nested children); raises: budget increases after firstAt
+export type Finding = {
+  id: string; class: FindingClass; note: string; blocks: string[]; state: FindingState; at: number; settledBy?: string[]   // at: epoch ms first recorded
+  // 0.19.0
+  cause?: Cause; decision?: Decision; decidedAt?: number; remedied?: number
+  grants?: number; closedAt?: number               // closedAt: epoch ms it last became resolved or unresolved
+}
+// ---- 0.19.0 delivery velocity: all new fields optional; absent means 0.18.0 behaviour
+export type DeliveryMode = 'experimental' | 'standard' | 'production'
+export type DeliveryState = 'none' | 'implemented' | 'buildable' | 'safe-to-run' | 'validated' | 'production-ready'
+export type Proof = 'build' | 'critical' | 'regression' | 'release'
+export type Cause = 'introduced' | 'pre-existing' | 'environmental' | 'infra' | 'test-assumption' | 'out-of-scope'
+export type Decision = 'isolate' | 'defer' | 'escalate'
+export type BudgetName = 'investigations' | 'reviews' | 'remediation' | 'expensive' | 'blocking' | 'nested'
+export type OnPath = { why: string; alternative: string }
+export type Justify = { finding?: string; reason: string }
+export type Delivery = {
+  mode: DeliveryMode
+  modeAt: number                                   // epoch ms the mode was last set (attach counts)
+  state: DeliveryState                             // derived by settleDelivery; never sent by the model
+  stateAt: number
+  selfDeclared?: boolean                           // the state rests on a no-tier (self-declared) check unit
+  run?: string; limits?: string                    // at most 400 characters each
+  shortfall?: { reason: string; at: number }       // at most 200 characters
+  used: Record<BudgetName, number>
+  grants: Partial<Record<BudgetName, number>>      // renewals granted after user turns
+  exhausted: Partial<Record<BudgetName, number>>   // epoch ms the budget was spent; cleared by renew
+  writes: number                                   // source writes attributed to this task
+}
+export type UnitRun = { firstAt: number; attempts: number; raises: number; writesEnd?: number }      // attempts: fresh spawns and resumes (not nested children); raises: budget increases after firstAt
 export type CommMode = 'concise' | 'normal' | 'verbose'
 // One rejected unit, counted once per (task, unit). Two of one task type at one tier
 // send that type one tier up for the rest of the session (§8): enforced for haiku and sonnet.
@@ -105,6 +137,7 @@ export type TaskSlot = {
   status: TaskStatus
   activeAt: number           // epoch ms it was last the active task (the most recent parked one becomes active on a close)
   findings?: Finding[]; objective?: string | null
+  delivery?: Delivery
 }
 export type Board = {
   taskId: string | null; repo: string | null                         // the active task's id and repository; null: no task is open
@@ -119,6 +152,7 @@ export type Board = {
   leadByTask: Record<string, Tokens>                                 // the lead's tokens by the task active at each request; '' = no task open
   boardSent: Record<string, { calls: number; chars: number }>        // AgentBoard calls applied, by task; '' = none
   findings?: Finding[]; objective?: string | null                    // the active task's, as task/phase are
+  delivery?: Delivery; userTurnAt?: number                           // delivery: the active slot's, as findings/objective are
   unitRuns?: Record<string, UnitRun>                                 // key `${taskId ?? ''}:${unitId}`; session-wide
 }
 

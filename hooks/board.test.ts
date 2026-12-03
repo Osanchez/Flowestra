@@ -544,7 +544,7 @@ describe('answers', () => {
     const items = units?.items as { additionalProperties: unknown; required: unknown; properties: Record<string, Record<string, unknown>> }
     expect(items.additionalProperties).toBe(false)
     expect(items.required).toEqual(['id', 'label', 'wave'])
-    expect(Object.keys(items.properties)).toEqual(['id', 'label', 'wave', 'dependsOn', 'declared', 'tier', 'kind', 'audit', 'verdict', 'spec', 'context', 'check', 'resource', 'budget', 'investigate', 'delegate'])
+    expect(Object.keys(items.properties)).toEqual(['id', 'label', 'wave', 'dependsOn', 'declared', 'tier', 'kind', 'audit', 'verdict', 'spec', 'context', 'check', 'proves', 'onPath', 'remedies', 'justify', 'resource', 'budget', 'investigate', 'delegate'])
     expect(items.properties.tier?.enum).toEqual(['opus', 'sonnet', 'haiku', null])
     expect(items.properties.tier?.type).toEqual(['string', 'null'])
     expect(items.properties.kind?.enum).toEqual([
@@ -560,7 +560,7 @@ describe('answers', () => {
   })
   test('the schema has taskId, repo, close and unit context', () => {
     const props = BOARD_TOOL_SCHEMA.properties as Record<string, Record<string, unknown>>
-    expect(Object.keys(props)).toEqual(['task', 'taskId', 'repo', 'close', 'phase', 'wave', 'units', 'findings', 'mark'])
+    expect(Object.keys(props)).toEqual(['task', 'taskId', 'repo', 'close', 'phase', 'wave', 'units', 'findings', 'mark', 'delivery'])
     expect(props.taskId?.type).toBe('string')
     expect(props.repo?.type).toBe('string')
     expect(props.close?.type).toBe('boolean')
@@ -960,6 +960,138 @@ describe('0.18.0: findings and mark', () => {
     for (const key of ['check', 'resource', 'budget', 'investigate', 'delegate']) expect('description' in (unitProps[key] ?? {})).toBe(false)
     expect('description' in (props.findings ?? {})).toBe(false)
     expect('description' in (props.mark ?? {})).toBe(false)
-    expect(BOARD_TOOL_DESCRIPTION).toContain(' Optional on any unit: check (targeted, integration or full: it validates) and resource (exclusive resources it holds while running); with a tier: budget ({minutes, attempts, tokens}), investigate ({finding, question, value, stopWhen, criterion}: needs budget minutes and attempts) and delegate ({workers, depth}, sonnet or opus: lets its worker start nested workers, off without it).\n- findings: findings of the task to record or change, matched by id: class (blocking, relevant, deferred or unverified), note, blocks (blocking only: the unit ids it holds) and state (open, resolved or unresolved; default open).\n- mark: {unit id: accepted or rejected, or for your own unit pending, done or failed}: sets verdicts and states without resending units.\n')
+    expect(BOARD_TOOL_DESCRIPTION).toContain(' Optional on any unit: check (targeted, integration or full: it validates) and resource (exclusive resources it holds while running); with a tier: budget ({minutes, attempts, tokens}), investigate ({finding, question, value, stopWhen, criterion}: needs budget minutes and attempts) and delegate ({workers, depth}, sonnet or opus: lets its worker start nested workers, off without it). With check: proves (build, critical, regression or release: what its accepted result shows). A check, review or resource-holding unit that others depend on needs onPath ({why, alternative}: what waits on it and why nothing existing serves). remedies: the finding id a unit fixes; justify ({finding, reason}): why a review past its budget is needed. A writing unit can carry check and proves itself (the light path).\n- findings: findings of the task to record or change, matched by id: class (blocking, correction, relevant, deferred or unverified), note, blocks (blocking only: the unit ids it holds), state (open, resolved or unresolved; default open), cause (introduced, pre-existing, environmental, infra, test-assumption or out-of-scope) and decision (isolate, defer or escalate).\n- mark: {unit id: accepted or rejected, or for your own unit pending, done or failed}: sets verdicts and states without resending units.\n- delivery: the task\'s mode (experimental, standard or production), run (how to launch it, flags included), limits (what is left unvalidated), shortfall (why it ends below its mode\'s state) and renew (a spent budget, after the user answered). Its state is derived from accepted checks: never sent.\n')
+  })
+})
+
+describe('0.19.0: unit fields proves, onPath, remedies, justify', () => {
+  const at = 'unit "s" (units[0]): '
+  const sonnet = (extra: Record<string, unknown> = {}) => tiered('s', { tier: 'sonnet', kind: 'implement', audit: auditFor('sonnet'), ...extra })
+  const PROVES = (got: string) => `${at}field "proves" must be an array of 1 to 4 of build, critical, regression and release, got ${got}`
+  const ONPATH = (got: string) => `${at}field "onPath" must be an object with why and alternative (each at most 200 characters), got ${got}`
+  const REMEDIES = (got: string) => `${at}field "remedies" must be a finding id (a-z, 0-9 and "-", at most 32 characters), got ${got}`
+  const JUSTIFY = (got: string) => `${at}field "justify" must be an object with reason (at most 200 characters) and optionally finding, got ${got}`
+
+  test('a unit without the new fields parses to the 0.18.0 object, with no new keys', () => {
+    const [a] = accepted({ units: [tiered('s')] }).units!
+    expect(Object.keys(a!)).toEqual(['id', 'label', 'wave', 'dependsOn', 'declared', 'tier', 'kind', 'audit', 'verdict', 'spec', 'context'])
+    const [b] = accepted({ units: [tiered('s', { proves: null, onPath: null, remedies: null, justify: null })] }).units!
+    expect(Object.keys(b!)).toEqual(Object.keys(a!))
+  })
+  test('each new field round-trips', () => {
+    const [u] = accepted({ units: [sonnet({
+      check: 'targeted', proves: ['build', 'critical'], onPath: { why: ' w ', alternative: ' a ' },
+      remedies: ' f-1 ', justify: { reason: ' r ', finding: ' f-2 ' },
+    })] }).units!
+    expect(u).toMatchObject({ check: 'targeted', proves: ['build', 'critical'], onPath: { why: 'w', alternative: 'a' }, remedies: 'f-1', justify: { reason: 'r', finding: 'f-2' } })
+    expect(accepted({ units: [sonnet({ justify: { reason: 'r' } })] }).units![0]!.justify).toEqual({ reason: 'r' })
+    expect(accepted({ units: [unit('s', { check: 'full', proves: ['build', 'critical', 'regression', 'release'] })] }).units![0]!.proves).toHaveLength(4)
+    expect(accepted({ units: [unit('s', { onPath: { why: 'w', alternative: 'a' } })] }).units![0]!.onPath).toEqual({ why: 'w', alternative: 'a' })
+  })
+  test('proves: 1 to 4 distinct known proofs, only with check', () => {
+    for (const bad of [[], ['build', 'build'], ['nope'], 'build', ['build', 'critical', 'regression', 'release', 'build'], [1]]) {
+      expect(refused({ units: [sonnet({ check: 'full', proves: bad })] })).toBe(PROVES(Array.isArray(bad) ? 'an array' : JSON.stringify(bad)))
+    }
+    expect(refused({ units: [sonnet({ proves: ['build'] })] })).toBe(`${at}field "proves" is only for a unit with check`)
+    expect(refused({ units: [unit('s', { proves: ['build'] })] })).toBe(`${at}field "proves" is only for a unit with check`)
+  })
+  test('onPath: why and alternative, each 1 to 200 characters', () => {
+    for (const bad of ['x', [], { why: 'w' }, { alternative: 'a' }, { why: '', alternative: 'a' }, { why: ' ', alternative: 'a' }, { why: 'w', alternative: 'a'.repeat(201) }, { why: 'w', alternative: 'a', extra: 1 }]) {
+      expect(refused({ units: [sonnet({ onPath: bad })] })).toBe(ONPATH(Array.isArray(bad) ? 'an array' : typeof bad === 'object' ? 'an object' : JSON.stringify(bad)))
+    }
+    expect(accepted({ units: [sonnet({ onPath: { why: 'w'.repeat(200), alternative: 'a' } })] }).units).toHaveLength(1)
+  })
+  test('remedies and justify: tier units only, with their own refusals', () => {
+    for (const bad of [7, 'Bad Id', '', 'a'.repeat(33)]) expect(refused({ units: [sonnet({ remedies: bad })] })).toBe(REMEDIES(typeof bad === 'string' ? JSON.stringify(bad) : String(bad)))
+    for (const bad of ['x', {}, { finding: 'f' }, { reason: '' }, { reason: 'r'.repeat(201) }, { reason: 'r', finding: 'Bad Id' }, { reason: 'r', other: 1 }]) {
+      expect(refused({ units: [sonnet({ justify: bad })] })).toBe(JUSTIFY(typeof bad === 'string' ? JSON.stringify(bad) : 'an object'))
+    }
+    expect(refused({ units: [unit('s', { remedies: 'f1' })] })).toBe(`${at}field "remedies" is only for a unit with a tier`)
+    expect(refused({ units: [unit('s', { justify: { reason: 'r' } })] })).toBe(`${at}field "justify" is only for a unit with a tier`)
+  })
+})
+
+describe('0.19.0: finding cause and decision, and the correction class', () => {
+  const at = 'finding "f1" (findings[0]): '
+  test('cause, decision and class correction round-trip; a finding without them is unchanged', () => {
+    expect(accepted({ findings: [{ id: 'f1', class: 'correction', note: 'n', cause: 'test-assumption', decision: 'isolate' }] }).findings)
+      .toEqual([{ id: 'f1', class: 'correction', note: 'n', cause: 'test-assumption', decision: 'isolate' }])
+    expect(accepted({ findings: [{ id: 'f1', class: 'relevant', note: 'n', cause: null, decision: null }] }).findings)
+      .toEqual([{ id: 'f1', class: 'relevant', note: 'n' }])
+    for (const c of ['introduced', 'pre-existing', 'environmental', 'infra', 'test-assumption', 'out-of-scope']) expect(accepted({ findings: [{ id: 'f1', cause: c }] }).findings).toHaveLength(1)
+    for (const d of ['isolate', 'defer', 'escalate']) expect(accepted({ findings: [{ id: 'f1', decision: d }] }).findings).toHaveLength(1)
+  })
+  test('refusal texts', () => {
+    expect(refused({ findings: [{ id: 'f1', cause: 'bad' }] })).toBe(`${at}field "cause" must be one of introduced, pre-existing, environmental, infra, test-assumption, out-of-scope, got "bad"`)
+    expect(refused({ findings: [{ id: 'f1', cause: 3 }] })).toBe(`${at}field "cause" must be one of introduced, pre-existing, environmental, infra, test-assumption, out-of-scope, got 3`)
+    expect(refused({ findings: [{ id: 'f1', decision: 'bad' }] })).toBe(`${at}field "decision" must be one of isolate, defer, escalate, got "bad"`)
+    expect(refused({ findings: [{ id: 'f1', class: 'nope' }] })).toBe(`${at}field "class" must be one of blocking, correction, relevant, deferred, unverified, got "nope"`)
+  })
+})
+
+describe('0.19.0: delivery', () => {
+  const MSG = (got: string) => `field "delivery" must be an object with any of mode (experimental, standard or production), run and limits (at most 400 characters each), shortfall (at most 200) and renew (investigations, reviews, remediation, expensive, blocking or nested), got ${got}`
+  test('delivery alone is accepted, trimmed, and summarized', () => {
+    const u = accepted({ delivery: { mode: 'standard' } })
+    expect(u).toEqual({ delivery: { mode: 'standard' } })
+    expect(summarizeUpdate(u)).toBe('board updated: delivery')
+    expect(accepted({ delivery: { mode: 'production', run: ' r ', limits: ' l ', shortfall: ' s ', renew: 'blocking' } }).delivery)
+      .toEqual({ mode: 'production', run: 'r', limits: 'l', shortfall: 's', renew: 'blocking' })
+    expect(summarizeUpdate({ phase: 'done', delivery: { mode: 'experimental' } })).toBe('board updated: phase done, delivery')
+    for (const mode of ['experimental', 'standard', 'production']) expect(accepted({ delivery: { mode } }).delivery).toEqual({ mode })
+    for (const name of ['investigations', 'reviews', 'remediation', 'expensive', 'blocking', 'nested']) expect(accepted({ delivery: { renew: name } }).delivery).toEqual({ renew: name })
+  })
+  test('close and delivery are allowed in the same update', () => {
+    expect(accepted({ close: true, delivery: { shortfall: 'why' } })).toEqual({ close: true, delivery: { shortfall: 'why' } })
+  })
+  test('refusal text, verbatim', () => {
+    expect(refused({ delivery: 'x' })).toBe(MSG('"x"'))
+    expect(refused({ delivery: [] })).toBe(MSG('an array'))
+    expect(refused({ delivery: null })).toBe(MSG('null'))
+    expect(refused({ delivery: {} })).toBe(MSG('an object'))
+    expect(refused({ delivery: { mode: 'fast' } })).toBe(MSG('an object'))
+    expect(refused({ delivery: { run: '' } })).toBe(MSG('an object'))
+    expect(refused({ delivery: { run: 'r'.repeat(401) } })).toBe(MSG('an object'))
+    expect(refused({ delivery: { limits: 'l'.repeat(401) } })).toBe(MSG('an object'))
+    expect(refused({ delivery: { shortfall: 's'.repeat(201) } })).toBe(MSG('an object'))
+    expect(refused({ delivery: { renew: 'tokens' } })).toBe(MSG('an object'))
+    expect(refused({ delivery: { mode: 'standard', state: 'validated' } })).toBe(MSG('an object'))
+    expect(accepted({ delivery: { run: 'r'.repeat(400), shortfall: 's'.repeat(200) } }).delivery).toBeDefined()
+  })
+  test('the schema: new keys, enums and bounds, and no description on any property', () => {
+    const props = BOARD_TOOL_SCHEMA.properties as Record<string, Record<string, any>>
+    expect(props.delivery).toMatchObject({ type: 'object', additionalProperties: false, minProperties: 1 })
+    expect(props.delivery!.properties.mode.enum).toEqual(['experimental', 'standard', 'production'])
+    expect(props.delivery!.properties.renew.enum).toEqual(['investigations', 'reviews', 'remediation', 'expensive', 'blocking', 'nested'])
+    expect(props.delivery!.properties.run.maxLength).toBe(400)
+    expect(props.delivery!.properties.limits.maxLength).toBe(400)
+    expect(props.delivery!.properties.shortfall.maxLength).toBe(200)
+    const unitProps = props.units!.items.properties as Record<string, Record<string, any>>
+    expect(unitProps.proves).toMatchObject({ type: 'array', maxItems: 4, items: { enum: ['build', 'critical', 'regression', 'release'] } })
+    expect(unitProps.onPath).toMatchObject({ additionalProperties: false, required: ['why', 'alternative'] })
+    expect(unitProps.onPath!.properties.why.maxLength).toBe(200)
+    expect(unitProps.remedies!.pattern).toBe('^\\s*[a-z0-9][a-z0-9-]{0,31}\\s*$')
+    expect(unitProps.justify).toMatchObject({ additionalProperties: false, required: ['reason'] })
+    expect(unitProps.justify!.properties.reason.maxLength).toBe(200)
+    const findProps = props.findings!.items.properties as Record<string, Record<string, any>>
+    expect(findProps.cause!.enum).toEqual(['introduced', 'pre-existing', 'environmental', 'infra', 'test-assumption', 'out-of-scope'])
+    expect(findProps.decision!.enum).toEqual(['isolate', 'defer', 'escalate'])
+    expect(findProps.class!.enum).toEqual(['blocking', 'correction', 'relevant', 'deferred', 'unverified'])
+    const walk = (node: unknown, path: string): string[] => {
+      if (typeof node !== 'object' || node === null) return []
+      const out: string[] = []
+      for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+        if (key === 'description') out.push(path)
+        if (key === 'properties') for (const [name, sub] of Object.entries(value as Record<string, unknown>)) out.push(...walk(sub, `${path}.${name}`), ...(sub && typeof sub === 'object' && 'description' in sub ? [`${path}.${name}`] : []))
+        else if (key === 'items') out.push(...walk(value, `${path}[]`))
+      }
+      return out
+    }
+    expect(walk(BOARD_TOOL_SCHEMA, '')).toEqual([])
+  })
+  test('withFlowestraSections passes the delivery mode to the discipline section', () => {
+    const out = withFlowestraSections([], 'off', '', 'normal', 'standard')
+    expect(out.find(x => x.id === 'flowestra:discipline')).toEqual((disciplineSection as any)('normal', 'standard'))
+    expect(withFlowestraSections([], 'off', '', 'normal')).toEqual(withFlowestraSections([], 'off', '', 'normal', undefined))
   })
 })
