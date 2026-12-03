@@ -345,6 +345,16 @@ describe('0.19.0 delivery in the journal', () => {
       expect(back?.units).toHaveLength(1)
     }
   })
+  test('delivery ends round-trips; a malformed ends is dropped and the delivery kept', () => {
+    const withEnds = slot({ delivery: { ...delivery(), ends: { u1: 3, 'check-2': 0 } } as Delivery })
+    expect(parseStateJson(stateJson(input(withEnds)))).toEqual(withEnds)
+    const tooMany = Object.fromEntries(Array.from({ length: 201 }, (_, i) => [`u${i}`, 1]))
+    for (const bad of [[1], 'x', { U1: 1 }, { u1: 'n' }, { u1: null }, { ['x'.repeat(33)]: 1 }, tooMany]) {
+      const back = tampered(s => { s['delivery'] = { ...delivery(), ends: bad } })
+      expect(back?.delivery?.mode).toBe('experimental')
+      expect(back?.delivery).not.toHaveProperty('ends')
+    }
+  })
   test('a delivery with missing used keys reads them as 0', () => {
     const back = tampered(s => { s['delivery'] = { ...delivery(), used: { reviews: 2 } } })
     expect(back?.delivery?.used).toEqual({ investigations: 0, reviews: 2, remediation: 0, expensive: 0, blocking: 0, nested: 0 })

@@ -595,6 +595,7 @@ const DSTATES: readonly DeliveryState[] = ['none', 'implemented', 'buildable', '
 const PROOFS: readonly Proof[] = ['build', 'critical', 'regression', 'release']
 const CAUSES: readonly Cause[] = ['introduced', 'pre-existing', 'environmental', 'infra', 'test-assumption', 'out-of-scope']
 const DECISIONS: readonly Decision[] = ['isolate', 'defer', 'escalate']
+const UNIT_ID = /^[a-z0-9][a-z0-9-]{0,31}$/
 const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
 const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v)
 
@@ -733,6 +734,14 @@ function readDelivery(v: unknown): Delivery | null {
   if (sf !== undefined) {
     if (!isObj(sf) || !isStr(sf['reason']) || !isNum(sf['at'])) return null
     out.shortfall = { reason: sf['reason'], at: sf['at'] }
+  }
+  // ends (B7): unit id -> delivery writes when it ended; malformed drops only this field.
+  const ends = v['ends']
+  if (isObj(ends)) {
+    const keys = Object.keys(ends)
+    if (keys.length <= 200 && keys.every(k => UNIT_ID.test(k) && isNum(ends[k]))) {
+      ;(out as Record<string, unknown>)['ends'] = Object.fromEntries(keys.map(k => [k, ends[k]]))
+    }
   }
   return out
 }
