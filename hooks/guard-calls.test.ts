@@ -664,7 +664,7 @@ describe('started', () => {
     expect(afterCall(l, bash('npm test', { start: T0, background: true }), ok('x', 'unset'), T0 + S).started).toBe('expensive')
     expect(afterCall(l, bash('npm test', { start: T0, readyAtStart: rdy, description: 'Blocking: x' }), ok('x', 'unset'), T0 + 2 * S).started).toBe('blocking')
     expect(afterCall(l, bash('ls', { start: T0 }), ok('x', true), T0 + S).started).toBeNull()
-    expect(afterCall(l, bash('npm test', { start: T0 }), { isError: false, text: 'd', isReadOnly: undefined, denied: true }, T0 + S).started).toBeNull()
+    expect(afterCall(l, bash('npm test', { start: T0 }), { isError: false, text: 'd', isReadOnly: undefined, denied: true }, T0 + S).started).toBeUndefined()
     expect(afterCall(l, { agent: 'main', tool: 'Edit', input: {} }, ok('x', 'unset'), T0).started).toBeUndefined()
   })
   test('a command measured at 60 s is expensive the next time', () => {
