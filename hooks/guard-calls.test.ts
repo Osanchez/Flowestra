@@ -8,6 +8,7 @@ import {
   beforeCall,
   checkReport,
   classifyMcp,
+  commandClass,
   errorKey,
   newLedger,
   overlap,
@@ -437,5 +438,238 @@ describe('audit cap and ledger cap', () => {
     expect(l.entries.size).toBe(LEDGER_CAP)
     for (let i = 0; i < 700; i++) afterCall(l, { agent: 'a', tool: 'Read', input: { i } }, bad('e'), T0 + i)
     expect(l.entries.size).toBeLessThanOrEqual(LEDGER_CAP)
+  })
+})
+
+describe('commandClass (X0)', () => {
+  const samples: [string, ReturnType<typeof commandClass>][] = [
+    ['make clean', 'invalidate'],
+    ['cargo   clean', 'invalidate'],
+    ['git clean -fdx', 'invalidate'],
+    ['docker build --no-cache .', 'invalidate'],
+    ['pip install --no-cache-dir x', null],
+    ['rm -rf node_modules', 'invalidate'],
+    ['rm -rf src/build/', 'invalidate'],
+    ['rm -rf mybuild', null],
+    ['make -j8', 'build'],
+    ['MAKE', 'build'],
+    ['make test', null],
+    ['npm run build', 'build'],
+    ['cargo build --release', 'build'],
+    ['docker compose build', 'build'],
+    ['pytest', 'suite'],
+    ['pytest -q tests', 'suite'],
+    ['pytest tests/test_a.py', null],
+    ['pytest tests/test_a.py::t', null],
+    ['pytest -k foo', null],
+    ['cargo test', 'suite'],
+    ['cargo test parser', null],
+    ['npm test', 'suite'],
+    ['npm test -- foo', null],
+    ['bun test', 'suite'],
+    ['bun test hooks/x.test.ts', null],
+    ['claude plugin test .', 'suite'],
+    ['go test ./...', 'suite'],
+    ['npm run dev', 'launch'],
+    ['uvicorn app:app', 'launch'],
+    ['docker compose up', 'launch'],
+    ['docker run img', 'launch'],
+    ['docker compose up -d', null],
+    ['docker compose up --detach', null],
+    ['docker run -d img', null],
+    ['docker run -itd img', null],
+    ['open -a Safari', null],
+    ['perf record ./a', 'profile'],
+    ['hyperfine "x"', 'profile'],
+    ['python -m cProfile a.py', 'profile'],
+    ['du /', 'inventory'],
+    ['find / -name x', 'inventory'],
+    ['find . -name x', null],
+    ['grep -rn foo /', 'inventory'],
+    ['ls', null],
+  ]
+  for (const [cmd, cls] of samples) test(`${cmd} is ${cls ?? 'no class'}`, () => expect(commandClass(cmd)).toBe(cls))
+})
+
+describe('delivery rules (X1-X5, AS1)', () => {
+  const task = (over: Partial<NonNullable<CallInfo['task']>> = {}): NonNullable<CallInfo['task']> => ({
+    id: 'T1',
+    mode: 'standard',
+    implemented: false,
+    expensive: { used: 0, limit: 2 },
+    blocking: { used: 0, limit: 1 },
+    ...over,
+  })
+  const at = T0 + 5 * S
+  test('X3 needs Invalidate:; text and kind exact', () => {
+    const l = newLedger()
+    const d = beforeCall(l, bash('make clean'), at)
+    expect(d?.kind).toBe('invalidate')
+    expect(d?.deny).toBe(
+      'Flowestra: this command clears reusable build output. Run the targeted or incremental build instead; if the cache really is invalid, give the call a description starting "Invalidate:" and why.',
+    )
+    expect(beforeCall(l, bash('make clean', { description: 'Invalidate: stale objects' }), at)).toBeNull()
+    expect(beforeCall(l, bash('make clean', { agent: 'a1' }), at)?.kind).toBe('invalidate')
+    expect(beforeCall(l, bash('pip install --no-cache-dir x'), at)).toBeNull()
+  })
+  test('X5 holds profiling until implemented; skipped without a task or in production', () => {
+    const l = newLedger()
+    const c = (extra: Partial<CallInfo>) => bash('hyperfine x', { background: true, agent: 'a1', ...extra })
+    expect(beforeCall(l, c({ task: task() }), at)?.deny).toBe(
+      'Flowestra: benchmarking waits until task "T1" is implemented (standard mode). Record it as a deferred finding, or give the call a description starting "Profile:" and why it is part of the implementation.',
+    )
+    expect(beforeCall(l, c({ task: task(), description: 'Profile: the change is a speedup' }), at)).toBeNull()
+    expect(beforeCall(l, c({ task: task({ mode: 'production' }) }), at)).toBeNull()
+    expect(beforeCall(l, c({ task: task({ implemented: true }) }), at)).toBeNull()
+    expect(beforeCall(l, c({}), at)).toBeNull()
+    expect(beforeCall(l, c({ task: null }), at)).toBeNull()
+  })
+  test('X1 wants an expected result in the main loop; text exact', () => {
+    const l = newLedger()
+    const t = task()
+    expect(beforeCall(l, bash('npm test', { task: t }), at)?.deny).toBe(
+      'Flowestra: an expensive suite run states its expected result in its description (for example "Full suite, expect all pass"). Say what it should show, then run it.',
+    )
+    expect(beforeCall(l, bash('npm test', { task: t, description: 'Full suite, expect all pass' }), at)).toBeNull()
+    expect(beforeCall(l, bash('npm test', { task: t, description: 'Rerun: edited' }), at)).toBeNull()
+    expect(beforeCall(l, bash('npm test', { task: t, agent: 'a1' }), at)).toBeNull()
+    expect(beforeCall(l, bash('npm test'), at)).toBeNull()
+  })
+  test('X1b wants a timeout or background for launch and profile; text exact', () => {
+    const l = newLedger()
+    const d = beforeCall(l, bash('npm run dev', { agent: 'a1' }), at)
+    expect(d?.deny).toBe('Flowestra: a launch run needs a stopping condition: give it a timeout or run it in the background.')
+    expect(beforeCall(l, { agent: 'a1', tool: 'Bash', input: { command: 'npm run dev', timeout: 30000 } }, at)).toBeNull()
+    expect(beforeCall(l, bash('npm run dev', { agent: 'a1', background: true }), at)).toBeNull()
+    expect(beforeCall(l, bash('docker compose up -d', { agent: 'a1' }), at)).toBeNull()
+    expect(beforeCall(l, bash('hyperfine x', { agent: 'a1' }), at)?.deny).toContain('a profile run needs')
+  })
+  test('X4 holds past the expensive budget; text exact', () => {
+    const l = newLedger()
+    const t = task({ expensive: { used: 2, limit: 2 } })
+    const d = beforeCall(l, bash('make', { agent: 'a1', task: t }), at)
+    expect(d?.kind).toBe('expensive')
+    expect(d?.deny).toBe(
+      'Flowestra: task "T1" has used its 2 expensive run(s) (standard budget). Decide: deliver with what is validated, defer, isolate or escalate; after the user answers, the orchestrator sends delivery renew expensive.',
+    )
+    expect(beforeCall(l, bash('make', { agent: 'a1', task: task() }), at)).toBeNull()
+    expect(beforeCall(l, bash('make', { agent: 'a1' }), at)).toBeNull()
+    expect(beforeCall(l, bash('ls', { agent: 'a1', task: t }), at)).toBeNull()
+  })
+  test('AS1 holds a foreground suite in the main loop while units are ready; text exact', () => {
+    const l = newLedger()
+    const c = (extra: Partial<CallInfo>) => bash('npm test', { readyAtStart: ['U1', 'U2'], ...extra })
+    const d = beforeCall(l, c({}), at)
+    expect(d?.kind).toBe('async')
+    expect(d?.deny).toBe(
+      'Flowestra: units U1, U2 are ready and this suite run would hold you for its whole length. Start them first and run this with run_in_background (you are told when it ends), or give it a description starting "Blocking:" and what waits on its result.',
+    )
+    expect(beforeCall(l, c({ background: true }), at)).toBeNull()
+    expect(beforeCall(l, c({ description: 'Blocking: the merge waits on it' }), at)).toBeNull()
+    expect(beforeCall(l, c({ agent: 'a1' }), at)).toBeNull()
+    expect(beforeCall(l, bash('npm test', { readyAtStart: [] }), at)).toBeNull()
+  })
+  test('AS1b holds Blocking: past the blocking budget; text exact', () => {
+    const l = newLedger()
+    const c = (used: number, extra: Partial<CallInfo> = {}) =>
+      bash('npm test', { readyAtStart: ['U1'], description: 'Blocking: expect pass', task: task({ blocking: { used, limit: 1 } }), ...extra })
+    expect(beforeCall(l, c(1), at)?.deny).toBe('Flowestra: task "T1" has used its 1 blocking run(s) (standard budget): run this in the background, or escalate.')
+    expect(beforeCall(l, c(0), at)?.kind ?? null).not.toBe('async')
+    expect(beforeCall(l, c(1, { task: null }), at)).toBeNull()
+  })
+  test('rules run in the order X3, X5, X1, X1b, X4, AS1, X2, before P2', () => {
+    const l = newLedger()
+    expect(beforeCall(l, bash('make clean', { task: task() }), at)?.kind).toBe('invalidate')
+    const t = task({ expensive: { used: 5, limit: 2 } })
+    expect(beforeCall(l, bash('hyperfine x', { task: t }), at)?.deny).toContain('benchmarking waits')
+    expect(beforeCall(l, bash('hyperfine x', { task: task({ implemented: true, expensive: t.expensive }) }), at)?.deny).toContain('an expensive profile run states')
+    expect(beforeCall(l, bash('hyperfine x', { task: t, description: 'Profile: expect fast' }), at)?.deny).toContain('stopping condition')
+    expect(beforeCall(l, bash('make', { task: t, description: 'expect ok', readyAtStart: ['U1'] }), at)?.deny).toContain('has used its 2 expensive')
+    expect(beforeCall(l, bash('make', { readyAtStart: ['U1'] }), at)?.kind).toBe('async')
+    afterCall(l, bash('make', { start: T0, cwd: '/r', agent: 'a1' }), ok('o', 'unset'), T0 + 90 * S)
+    expect(beforeCall(l, bash('make', { agent: 'a1', cwd: '/r' }), T0 + 95 * S)?.kind).toBe('rerun')
+  })
+})
+
+describe('X2 and source writes', () => {
+  const run = (l: ReturnType<typeof newLedger>, cmd: string, dur: number, extra: Partial<CallInfo> = {}, r: CallResult = ok('out', 'unset')) =>
+    afterCall(l, bash(cmd, { start: T0, cwd: '/repo', ...extra }), r, T0 + dur)
+  const edit = (l: ReturnType<typeof newLedger>, tool: string, input: unknown, r: CallResult = ok('done', 'unset')) =>
+    afterCall(l, { agent: 'main', tool, input }, r, T0 + 5 * S)
+  test('X2 holds a passed build rerun by another agent in the same folder with no source write; text exact', () => {
+    const l = newLedger()
+    run(l, 'make', 12 * S, { agent: 'a1234567890' })
+    const d = beforeCall(l, bash('make', { agent: 'a2', cwd: '/repo' }), T0 + 72 * S)
+    expect(d?.kind).toBe('rerun')
+    expect(d?.deny).toBe(
+      'Flowestra: this command ran 1 min ago in this folder (agent a1234567, 12 s, passed) and no source file has changed since. Its result stands: use that result instead of running it again. To run it anyway, give the call a description starting "Rerun:" and the reason.',
+    )
+    expect(beforeCall(l, bash('make', { agent: 'a1234567890', cwd: '/repo' }), T0 + 72 * S)?.deny).toContain('(you, 12 s, passed)')
+    expect(beforeCall(l, bash('make', { agent: 'a1234567890', cwd: '/repo' }), T0 + 72 * S)?.deny).toContain('use your earlier result')
+    const m = newLedger()
+    run(m, 'npm test', 30 * S, { agent: 'main' }, bad('boom'))
+    expect(beforeCall(m, bash('npm test', { agent: 'a2', cwd: '/repo' }), T0 + 40 * S)?.deny).toContain('(the orchestrator, 30 s, failed)')
+  })
+  test('X2 does not hold a different or unknown folder, background, or after 4 h', () => {
+    const l = newLedger()
+    run(l, 'make', 12 * S, { agent: 'a1' })
+    expect(beforeCall(l, bash('make', { agent: 'a2', cwd: '/other' }), T0 + 20 * S)).toBeNull()
+    expect(beforeCall(l, bash('make', { agent: 'a2' }), T0 + 20 * S)).toBeNull()
+    expect(beforeCall(l, bash('make', { agent: 'a2', cwd: '/repo', background: true }), T0 + 20 * S)).toBeNull()
+    expect(beforeCall(l, bash('make', { agent: 'a2', cwd: '/repo' }), T0 + 4 * 3600 * S + 20 * S)).toBeNull()
+    const u = newLedger()
+    run(u, 'make', 12 * S, { agent: 'a1', cwd: undefined })
+    expect(beforeCall(u, bash('make', { agent: 'a2' }), T0 + 20 * S)).toBeNull()
+  })
+  test('X2 allows it after a source write or with Rerun:', () => {
+    const l = newLedger()
+    run(l, 'make', 12 * S, { agent: 'a1' })
+    expect(beforeCall(l, bash('make', { agent: 'a2', cwd: '/repo', description: 'Rerun: tests edited' }), T0 + 20 * S)).toBeNull()
+    expect(edit(l, 'Edit', { file_path: '/repo/a.ts' }).sourceWrite).toBe(true)
+    expect(beforeCall(l, bash('make', { agent: 'a2', cwd: '/repo' }), T0 + 20 * S)).toBeNull()
+  })
+  test('X2 holds a measured (60 s) command that is not a build or suite', () => {
+    const l = newLedger()
+    run(l, 'node slow.js', 70 * S, { agent: 'a1' })
+    expect(beforeCall(l, bash('node slow.js', { agent: 'a2', cwd: '/repo' }), T0 + 80 * S)?.kind).toBe('rerun')
+    const s = newLedger()
+    run(s, 'node fast.js', 20 * S, { agent: 'a1' })
+    expect(beforeCall(s, bash('node fast.js', { agent: 'a2', cwd: '/repo' }), T0 + 30 * S)).toBeNull()
+  })
+  test('source writes skip docs paths and failed edits', () => {
+    const l = newLedger()
+    for (const p of ['/r/a.md', '/r/a.MDX', '/r/a.rst', '/r/notes.txt']) expect(edit(l, 'Write', { file_path: p }).sourceWrite).toBe(false)
+    expect(edit(l, 'Write', { file_path: '/r/a.ts' }, bad('no')).sourceWrite).toBe(false)
+    expect(edit(l, 'Edit', {}).sourceWrite).toBe(false)
+    expect(l.sourceWrites).toBe(0)
+    expect(edit(l, 'NotebookEdit', { notebook_path: '/r/n.ipynb' }).sourceWrite).toBe(true)
+    expect(l.sourceWrites).toBe(1)
+    expect(l.writes).toBe(6) // docs (4) and the pathless edit still count for P2; failed ones do not
+  })
+  test('source writes skip build, suite, launch and profile Bash and read-only Bash', () => {
+    const l = newLedger()
+    for (const c of ['make', 'npm test', 'npm run dev', 'hyperfine x']) expect(run(l, c, S, {}, ok('x', 'unset')).sourceWrite).toBe(false)
+    expect(run(l, 'ls', S, {}, ok('x', true)).sourceWrite).toBe(false)
+    expect(run(l, 'touch a', S, {}, ok('', 'unset')).sourceWrite).toBe(true)
+    expect(run(l, 'touch b', S, {}, { isError: false, text: 'denied', isReadOnly: undefined, denied: true }).sourceWrite).toBe(false)
+    expect(l.sourceWrites).toBe(1)
+  })
+})
+
+describe('started', () => {
+  const rdy = ['U1']
+  test('an allowed expensive start is expensive; a Blocking: pass is blocking; others null', () => {
+    const l = newLedger()
+    expect(afterCall(l, bash('npm test', { start: T0 }), ok('x', 'unset'), T0 + S).started).toBe('expensive')
+    expect(afterCall(l, bash('npm test', { start: T0, background: true }), ok('x', 'unset'), T0 + S).started).toBe('expensive')
+    expect(afterCall(l, bash('npm test', { start: T0, readyAtStart: rdy, description: 'Blocking: x' }), ok('x', 'unset'), T0 + 2 * S).started).toBe('blocking')
+    expect(afterCall(l, bash('ls', { start: T0 }), ok('x', true), T0 + S).started).toBeNull()
+    expect(afterCall(l, bash('npm test', { start: T0 }), { isError: false, text: 'd', isReadOnly: undefined, denied: true }, T0 + S).started).toBeNull()
+    expect(afterCall(l, { agent: 'main', tool: 'Edit', input: {} }, ok('x', 'unset'), T0).started).toBeNull()
+  })
+  test('a command measured at 60 s is expensive the next time', () => {
+    const l = newLedger()
+    expect(afterCall(l, bash('node slow.js', { start: T0 }), ok('x', 'unset'), T0 + 70 * S).started).toBeNull()
+    expect(afterCall(l, bash('node slow.js', { start: T0 + 100 * S }), ok('x', 'unset'), T0 + 101 * S).started).toBe('expensive')
   })
 })

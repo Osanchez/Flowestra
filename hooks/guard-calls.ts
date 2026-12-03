@@ -18,6 +18,20 @@ export type McpCategory =
 /** The root unit's budget state for B1 (plain copy of unitBudgetState's answer). */
 export type BudgetView = { over: 'minutes' | 'tokens' | null; unitId: string; limit: number }
 
+// Local alias: the shared DeliveryMode lives in types/index.d.ts (added by another unit); only the shape matters here.
+type DeliveryMode = 'experimental' | 'standard' | 'production'
+
+export type CmdClass = 'invalidate' | 'build' | 'suite' | 'launch' | 'profile' | 'inventory'
+
+/** The delivery task a call belongs to (0.19.0); absent or null: no delivery task. */
+export type CallTask = {
+  id: string
+  mode: DeliveryMode
+  implemented: boolean
+  expensive: { used: number; limit: number }
+  blocking: { used: number; limit: number }
+}
+
 export type CallInfo = {
   agent: string // 'main' or the agentId
   tool: string
@@ -27,6 +41,8 @@ export type CallInfo = {
   background?: boolean // Bash run_in_background; falls back to input.run_in_background
   readyAtStart?: string[] // main loop only: readyUnits when the call started (P3)
   budget?: BudgetView | null // subagent only: the root unit's budget state (B1)
+  cwd?: string // spawn cwd of the agent; the session cwd for main (X2)
+  task?: CallTask | null // the delivery task; absent or null skips X1, X4, X5, AS1b
 }
 
 export type CallResult = {
@@ -38,11 +54,12 @@ export type CallResult = {
   readyAtEnd?: string[] // main loop only: readyUnits when the call ended (P3)
 }
 
-export type DenyKind = 'budget' | 'poll' | 'rerun' | 'mcp'
+export type DenyKind = 'budget' | 'poll' | 'rerun' | 'mcp' | 'expensive' | 'invalidate' | 'async'
 
 export type CallLedger = {
   entries: Map<string, unknown> // every keyed record, LRU-capped at LEDGER_CAP in all
   writes: number // session-wide write counter (P2)
+  sourceWrites: number // source-write counter (X2): writes that are not docs or build/suite/launch/profile Bash
   seq: number // ordering clock for "since" tests
   auditCount: number // mcp and discipline lines written
   auditCapped: boolean // the one cap line has been issued
@@ -57,9 +74,10 @@ const RERUN_WINDOW_MS = 60 * 60_000
 const HOLD_MS = 120_000
 const M3_HOLD_MS = 10 * 60_000
 const TIMEOUT_WINDOW_MS = 10 * 60_000
+const X2_WINDOW_MS = 4 * 60 * 60_000
 const LONG_REPORT = 3000
 
-export const newLedger = (): CallLedger => ({ entries: new Map(), writes: 0, seq: 0, auditCount: 0, auditCapped: false })
+export const newLedger = (): CallLedger => ({ entries: new Map(), writes: 0, sourceWrites: 0, seq: 0, auditCount: 0, auditCapped: false })
 
 // ---------------------------------------------------------------- helpers
 
@@ -202,10 +220,53 @@ const descriptionOf = (call: CallInfo): string => {
 const isBackground = (call: CallInfo): boolean =>
   call.background ?? (call.input as { run_in_background?: unknown } | null | undefined)?.run_in_background === true
 
+// ---------------------------------------------------------------- X0 classifier
+
+const CLASSES: readonly (readonly [CmdClass, RegExp])[] = [
+  [
+    'invalidate',
+    /\b(make|ninja|cargo|go|gradlew?|mvn|bazel|dotnet|xcodebuild)\s+clean\b|\bgit\s+clean\s+-\w*[fdx]|--no-cache(?![\w-])|--clean-first\b|--rebuild\b|\brm\s+-\w*r\w*\s+(\S*\/)?(\.?cache|build|dist|target|out|node_modules|DerivedData|\.next|\.turbo|__pycache__|\.gradle)(\/|\s|$)|shader[-_ ]?cache/i,
+  ],
+  [
+    'build',
+    /\b(make|ninja)(\s+(-j\s*\d+|all))*\s*($|[;&|])|\bcargo\s+build\b|\b(npm|yarn|pnpm)\s+(run\s+)?build\b|\bgradlew?\s+(build|assemble)\b|\bmvn\s+(package|install|verify)\b|\bbazel\s+build\b|\bdotnet\s+build\b|\bxcodebuild\b|\bcmake\s+--build\b|\bdocker(\s+compose)?\s+build\b|\bgo\s+build\s+\.\/\.\.\./i,
+  ],
+  [
+    'suite',
+    /\b(pytest|py\.test)\b(?![^;&|]*(::|\s-k\s|\.py\b))|\b(npm|yarn|pnpm)\s+(run\s+)?test\b(?!\s+--\s+\S)|\bcargo\s+test\b(?!\s+[^-\s])|\bgo\s+test\s+\.\/\.\.\.|\bjest\b(?!\s+[^-\s])|\bctest\b|\bclaude\s+plugin\s+test\b|\bmvn\s+test\b|\bgradlew?\s+test\b|\bdotnet\s+test\b|\bbun\s+test\b(?!\s+[^-\s])/i,
+  ],
+  ['launch', /\b(npm|yarn|pnpm)\s+(run\s+)?(start|dev|serve)\b|\bflask\s+run\b|\buvicorn\b/i],
+  ['profile', /\bperf\s+record\b|\bpy-spy\b|\bvalgrind\b|\bxctrace\b|\bhyperfine\b|--profile\b|\bcProfile\b|\bbench(mark)?\b/i],
+  ['inventory', /\b(find|du)\s+(\/|~)(\s|$)|\bgrep\s+-\w*r\w*\s[^;&|]*\s(\/|~)(\s|$)/i],
+]
+// B3: docker up/run is a launch unless detached (-d, a short group containing d, or --detach); open -a is not one.
+const DOCKER_LAUNCH = /\bdocker(\s+compose)?\s+(up|run)\b/i
+const DOCKER_DETACHED = /(^|\s)(-\w*d\w*|--detach)(?=\s|$|=)/i
+
+// command: a Bash command line. Returns its class (first match wins, case-insensitive, whitespace collapsed) or null.
+export const commandClass = (command: string): CmdClass | null => {
+  const c = command.trim().replace(/\s+/g, ' ')
+  for (const [cls, re] of CLASSES) {
+    if (cls === 'profile' && DOCKER_LAUNCH.test(c) && !DOCKER_DETACHED.test(c)) return 'launch'
+    if (re.test(c)) return cls
+  }
+  return null
+}
+
+const isExpensiveClass = (cls: CmdClass | null): boolean => cls === 'build' || cls === 'suite' || cls === 'launch' || cls === 'profile' || cls === 'inventory'
+const startsWith = (call: CallInfo, word: string): boolean => new RegExp(`^\\s*${word}:`, 'i').test(descriptionOf(call))
+const DOC_PATH = /\.(md|mdx|rst|txt)$/i
+const writePath = (call: CallInfo): string | null => {
+  const i = call.input as { file_path?: unknown; notebook_path?: unknown } | null | undefined
+  const p = call.tool === 'NotebookEdit' ? (i?.notebook_path ?? i?.file_path) : (i?.file_path ?? i?.notebook_path)
+  return typeof p === 'string' && p ? p : null
+}
+
 // ---------------------------------------------------------------- records
 
 type Recent = { textHash: string; end: number; ro: boolean }
 type Run = { end: number; dur: number; failed: boolean; writes: number }
+type XRun = { end: number; dur: number; failed: boolean; sourceWrites: number; agent: string }
 type Failure = { n: number; key: string; category: McpCategory; argsHash: string; seq: number; end: number; text: string; holdUntil: number }
 type Timeout = { end: number; seq: number; text: string }
 
@@ -231,6 +292,72 @@ const mcpAudit = (l: CallLedger, now: number, call: CallInfo, cat: McpCategory, 
   takeAudit(l, now, `${iso(now)} | mcp | ${call.agent} | ${call.tool} | ${cat} | ${outcome} | attempts ${attempts} | ${excerpt(text)}`)
 
 // ---------------------------------------------------------------- before
+
+const measuredLong = (l: CallLedger, call: CallInfo, cmd: string): boolean => {
+  const r = cmd ? get<Run>(l, `r|${call.agent}|${cmd}`) : undefined
+  return !!r && r.dur >= RERUN_MIN_MS
+}
+const isExpensive = (l: CallLedger, call: CallInfo, cmd: string, cls: CmdClass | null): boolean => isExpensiveClass(cls) || measuredLong(l, call, cmd)
+const xKey = (call: CallInfo, cmd: string): string => `x|${call.cwd}|${cmd}`
+
+// The X2 record that would hold this call, or null.
+const heldRun = (l: CallLedger, call: CallInfo, cmd: string, cls: CmdClass | null, now: number): XRun | null => {
+  if (isBackground(call) || !call.cwd || !cmd || startsWith(call, 'Rerun')) return null
+  const x = get<XRun>(l, xKey(call, cmd))
+  if (!x || now - x.end >= X2_WINDOW_MS || x.sourceWrites !== l.sourceWrites) return null
+  return cls === 'build' || cls === 'suite' || x.dur >= RERUN_MIN_MS || measuredLong(l, call, cmd) ? x : null
+}
+
+// Where a Bash call's started count comes from (shared by beforeCall's AS1 and afterCall): 'blocking' when a
+// main-loop foreground expensive run passed AS1 on "Blocking:", 'expensive' for any other expensive start.
+const startedKind = (l: CallLedger, call: CallInfo): 'expensive' | 'blocking' | null => {
+  const cmd = command(call)
+  if (!isExpensive(l, call, cmd, commandClass(cmd))) return null
+  if (call.agent === 'main' && !isBackground(call) && call.readyAtStart?.length && startsWith(call, 'Blocking')) return 'blocking'
+  return 'expensive'
+}
+
+// X3, X5, X1, X1b, X4, AS1, AS1b, X2 in that order (Bash only); null when none applies.
+const bashRules = (l: CallLedger, call: CallInfo, now: number): BeforeResult | null => {
+  const cmd = command(call)
+  const cls = commandClass(cmd)
+  const t = call.task ?? null
+  const deny = (kind: DenyKind, text: string): BeforeResult => ({ kind, audit: null, deny: text })
+  if (cls === 'invalidate' && !startsWith(call, 'Invalidate')) {
+    return deny('invalidate', 'Flowestra: this command clears reusable build output. Run the targeted or incremental build instead; if the cache really is invalid, give the call a description starting "Invalidate:" and why.')
+  }
+  if (t && t.mode !== 'production' && !t.implemented && cls === 'profile' && !startsWith(call, 'Profile')) {
+    return deny('expensive', `Flowestra: benchmarking waits until task "${t.id}" is implemented (${t.mode} mode). Record it as a deferred finding, or give the call a description starting "Profile:" and why it is part of the implementation.`)
+  }
+  // X1 needs a delivery task: without one the 0.18.0 behaviour stays (its tests run bare `make` from the main loop).
+  if (t && call.agent === 'main' && (cls === 'build' || cls === 'suite' || cls === 'launch' || cls === 'profile') && !/\bexpect/i.test(descriptionOf(call)) && !startsWith(call, 'Rerun')) {
+    return deny('expensive', `Flowestra: an expensive ${cls} run states its expected result in its description (for example "Full suite, expect all pass"). Say what it should show, then run it.`)
+  }
+  if ((cls === 'launch' || cls === 'profile') && !isBackground(call) && (call.input as { timeout?: unknown } | null | undefined)?.timeout == null) {
+    return deny('expensive', `Flowestra: a ${cls} run needs a stopping condition: give it a timeout or run it in the background.`)
+  }
+  const expensive = isExpensive(l, call, cmd, cls)
+  if (t && expensive && t.expensive.used >= t.expensive.limit && !heldRun(l, call, cmd, cls, now)) {
+    return deny('expensive', `Flowestra: task "${t.id}" has used its ${t.expensive.limit} expensive run(s) (${t.mode} budget). Decide: deliver with what is validated, defer, isolate or escalate; after the user answers, the orchestrator sends delivery renew expensive.`)
+  }
+  if (call.agent === 'main' && !isBackground(call) && call.readyAtStart?.length && expensive) {
+    if (!startsWith(call, 'Blocking')) {
+      return deny('async', `Flowestra: units ${call.readyAtStart.join(', ')} are ready and this ${cls ?? 'long'} run would hold you for its whole length. Start them first and run this with run_in_background (you are told when it ends), or give it a description starting "Blocking:" and what waits on its result.`)
+    }
+    if (t && t.blocking.used >= t.blocking.limit) {
+      return deny('async', `Flowestra: task "${t.id}" has used its ${t.blocking.limit} blocking run(s) (${t.mode} budget): run this in the background, or escalate.`)
+    }
+  }
+  const x = heldRun(l, call, cmd, cls, now)
+  if (x) {
+    const who = x.agent === call.agent ? 'you' : x.agent === 'main' ? 'the orchestrator' : `agent ${x.agent.slice(0, 8)}`
+    return deny(
+      'rerun',
+      `Flowestra: this command ran ${span(now - x.end)} ago in this folder (${who}, ${span(x.dur)}, ${x.failed ? 'failed' : 'passed'}) and no source file has changed since. Its result stands: use ${who === 'you' ? 'your earlier' : 'that'} result instead of running it again. To run it anyway, give the call a description starting "Rerun:" and the reason.`,
+    )
+  }
+  return null
+}
 
 export type BeforeResult = { deny: string; kind: DenyKind; audit: string | null }
 
@@ -270,6 +397,10 @@ export const beforeCall = (ledger: CallLedger, call: CallInfo, now: number): Bef
       ledger.entries.delete(tk)
     }
   }
+  if (call.tool === 'Bash') {
+    const hit = bashRules(ledger, call, now)
+    if (hit) return hit
+  }
   if (call.tool === 'Bash' && !isBackground(call)) {
     const cmd = command(call)
     const run = cmd ? get<Run>(ledger, `r|${call.agent}|${cmd}`) : undefined
@@ -305,6 +436,8 @@ export type AfterResult = {
   context: string | null // a line the model reads after the result (M6, P3)
   audit: string | null // one audit line (mcp failure or recovery), under the shared cap
   retry: number[] | null // M2: the remaining delays in ms; rerun after the first, then call afterCall again with attempts + 1
+  sourceWrite?: boolean // set on Edit, Write, NotebookEdit and Bash results (absent on others, so 0.18.0 results compare equal): ledger.sourceWrites moved
+  started?: 'expensive' | 'blocking' | null // set on Bash results (absent on others): an allowed expensive Bash start: the caller counts it against the task
 }
 
 // ledger; call (with start, readyAtStart); result (isError, text, isReadOnly, denied, attempts, readyAtEnd); now = end time.
@@ -328,11 +461,30 @@ export const afterCall = (ledger: CallLedger, call: CallInfo, result: CallResult
   const seq = ledger.seq
 
   // writes (P2): the counter moves before the run's own record is snapshotted (amendment A2)
+  const isWriteTool = call.tool === 'Edit' || call.tool === 'Write' || call.tool === 'NotebookEdit'
+  let sourceWrite = false
+  const cmd0 = call.tool === 'Bash' ? command(call) : ''
+  const cls0 = call.tool === 'Bash' ? commandClass(cmd0) : null
+  const wasLong = call.tool === 'Bash' && measuredLong(ledger, call, cmd0) // before this run replaces its record
   if (call.tool === 'Edit' || call.tool === 'Write' || call.tool === 'NotebookEdit') {
-    if (!result.isError) ledger.writes++
-  } else if (call.tool === 'Bash' && !result.isReadOnly && !result.denied) ledger.writes++
+    if (!result.isError) {
+      ledger.writes++
+      const p = writePath(call)
+      if (p && !DOC_PATH.test(p)) sourceWrite = true
+    }
+  } else if (call.tool === 'Bash' && !result.isReadOnly && !result.denied) {
+    ledger.writes++
+    if (cls0 !== 'build' && cls0 !== 'suite' && cls0 !== 'launch' && cls0 !== 'profile') sourceWrite = true
+  }
+  if (isWriteTool || call.tool === 'Bash') out.sourceWrite = sourceWrite
+  if (sourceWrite) ledger.sourceWrites++
+  if (call.tool === 'Bash' && !result.denied) out.started = startedKind(ledger, call)
   if (call.tool === 'Bash' && !isBackground(call) && !result.denied) {
-    const cmd = command(call)
+    const cmd = cmd0
+    const dur = Math.max(0, now - (call.start ?? now))
+    if (cmd && call.cwd && (cls0 === 'build' || cls0 === 'suite' || wasLong || dur >= RERUN_MIN_MS)) {
+      put(ledger, xKey(call, cmd), { end: now, dur, failed: result.isError, sourceWrites: ledger.sourceWrites, agent: call.agent } satisfies XRun)
+    }
     if (cmd) put(ledger, `r|${call.agent}|${cmd}`, { end: now, dur: Math.max(0, now - (call.start ?? now)), failed: result.isError, writes: ledger.writes } satisfies Run)
   }
 
