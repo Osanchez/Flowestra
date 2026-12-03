@@ -578,7 +578,7 @@ describe('answers', () => {
     expect(BOARD_TOOL_DESCRIPTION).toContain('- repo: the absolute path of the repository or folder the task works in (default: this session\'s).')
     expect(BOARD_TOOL_DESCRIPTION).toContain('- close: true closes the active task.')
     expect(BOARD_TOOL_DESCRIPTION.indexOf('- taskId:')).toBeGreaterThan(BOARD_TOOL_DESCRIPTION.indexOf('- task:'))
-    expect(BOARD_TOOL_DESCRIPTION).toContain('context (optional: up to 8 things the worker is given, each an absolute path, optionally with "#heading", or "<task-id>:<unit-id>" for that unit\'s newest journal entry; their text is placed in the worker\'s brief)')
+    expect(BOARD_TOOL_DESCRIPTION).toContain('context (optional: up to 8 things the worker is given, each an absolute path, optionally with "#heading", or "<task-id>:<unit-id>" for that unit\'s newest journal entry; their text goes in the worker\'s brief)')
   })
   test('summarizeUpdate names the task and the close', () => {
     const t = (id: string, tier: 'opus' | 'sonnet' | 'haiku') => parsedUnit(id, { declared: null, tier, kind: 'locate', audit: `a | ${tier} | c | d` })
