@@ -1,6 +1,6 @@
 {
   "name": "flowestra",
-  "version": "0.18.0",
+  "version": "0.19.0",
   "description": "Orchestrate Claude Code work across model tiers: a live Agent Board of your Opus, Sonnet and Haiku workers, a routing policy with a gate that enforces it, tasks across repositories, and a work journal on disk of every delegation.",
   "types": "./types/index.d.ts",
   "author": {
@@ -69,6 +69,20 @@
       "description": "Nested delegation is off unless a unit's delegate field allows it. This is the deepest any unit may allow: 1 (default) lets a worker start workers that do not start more; 2 or 3 allows that many levels below the orchestrator's worker.",
       "default": "1",
       "options": ["1", "2", "3"]
+    },
+    "deliveryMode": {
+      "type": "string",
+      "title": "Delivery mode",
+      "description": "What a code-changing task must reach before it is done. experimental (default): built, critical correctness and safety checks passed, run instructions and remaining limits recorded; no production-level validation unless you ask. standard: also integration and regression checks, material defects fixed. production: also release checks, documentation, performance and reviews. A task's own mode can differ; after work starts it changes only when you have answered since.",
+      "default": "experimental",
+      "options": ["experimental", "standard", "production"]
+    },
+    "deliveryBudgets": {
+      "type": "string",
+      "title": "Delivery budgets",
+      "description": "How many investigations, reviews, remediation attempts, expensive runs, blocking operations and nested workers a task may use before Flowestra asks for a decision (deliver, defer, isolate or escalate to you). default: the mode's numbers; tight: half; generous: double. A spent budget is renewed only after you answer.",
+      "default": "default",
+      "options": ["tight", "default", "generous"]
     }
   }
 }
