@@ -3348,7 +3348,7 @@ function gitStub(on: any, st: { diff: string; fail: boolean; runs: { argv: strin
   on('process.run', async (_: any, e: any) => {
     open += 1
     st.peak = Math.max(st.peak ?? 0, open)
-    await new Promise(r => setTimeout(r, 5))
+    for (let i = 0; i < 5; i++) await Promise.resolve()
     open -= 1
     st.runs.push({ argv: [...e.argv], init: e.init })
     if (st.fail) return { value: { exitCode: 128, stdout: '', stderr: 'not a git repository', isStdoutTruncated: false, isStderrTruncated: false } } as any
@@ -3359,7 +3359,7 @@ function gitStub(on: any, st: { diff: string; fail: boolean; runs: { argv: strin
 
 test('0.19.1: the git fingerprint is computed before and after a build or suite call, in its folder, and for no other call', async ($, on) => {
   const w = world()
-  const st = { diff: '', fail: false, runs: [] as { argv: string[]; init: any }[] }
+  const st: { diff: string; fail: boolean; runs: { argv: string[]; init: any }[]; peak?: number } = { diff: '', fail: false, runs: [] }
   gitStub(on, st)
   engine(on, w)
   await start($)
