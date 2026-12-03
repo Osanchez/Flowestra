@@ -120,15 +120,15 @@
 import { atom, read, update } from 'claude-code'
 import type { AgentSpawnInput, EngineInterface, Next, Register, Timer, ToolCallInput, ToolCallResult, TurnUsage } from 'claude-code'
 
-import type { Board, DeliveryMode, DeliveryState, GateCheck, GateFault, GateHealth, GateOutcome, LogEntry, TaskSlot, Tier, Unit, UngatedMark, Verdict, WorkerModels } from '../types'
+import type { Board, SavedLedger, DeliveryMode, DeliveryState, GateCheck, GateFault, GateHealth, GateOutcome, LogEntry, TaskSlot, Tier, Unit, UngatedMark, Verdict, WorkerModels } from '../types'
 import { communicationMode, nestedDepthOf } from './comms'
 import type { CommMode } from './comms'
 import { BUDGET_NAMES, atLeast, budgetScaleOf, compactionText, deliveryModeOf, limitOf, progressLine, requiredState } from './delivery'
 import type { BudgetScale } from './delivery'
 import { assignmentBlock, missingSections } from './contract'
 import { failOpen, runCheck } from './guard'
-import { AUDIT_CAP, C3_CONTEXT, afterCall, beforeCall, checkReport, classifyMcp, newLedger, stableHash } from './guard-calls'
-import type { BeforeResult, CallInfo, CallLedger, CallResult, CallTask } from './guard-calls'
+import { AUDIT_CAP, C3_CONTEXT, afterCall, beforeCall, checkReport, classifyMcp, commandClass, loadLedger, newLedger, parsePatterns, saveLedger, stableHash, treeFingerprint, verifiedRun } from './guard-calls'
+import type { BeforeResult, CallInfo, CallLedger, CallResult, CallTask, ExtraPatterns } from './guard-calls'
 import {
   GATE_SHAPE,
   UNGATED_SHORT,
@@ -254,6 +254,7 @@ import {
   taskSlots,
   tierOf,
   unitBudgetState,
+  markVerified,
   unitState,
   ungatedOf,
   updateRefusal,
@@ -289,6 +290,10 @@ const uiAtom = atom({ plugin: 'flowestra', key: 'ui' } as const, emptyUi(), { sh
 const logAtom = atom({ plugin: 'flowestra', key: 'log' } as const, emptyLog(), { shape: LOG_SHAPE })
 // Gate health (0.11.0): its own atom, so a board that cannot be read never loses the count.
 const gateAtom = atom({ plugin: 'flowestra', key: 'gate' } as const, emptyHealth(0), { shape: GATE_SHAPE })
+
+// The guard ledger kept in session state (0.19.1), so a mod reload keeps it.
+const GUARD_SHAPE = 'guard-1'
+const guardAtom = atom({ plugin: 'flowestra', key: 'guard' } as const, saveLedger(newLedger()), { shape: GUARD_SHAPE })
 
 const PANE_ID = 'flowestra'
 const PANE_TITLE = 'Agent Board'
@@ -382,7 +387,28 @@ function resetDelivery(): void {
   runnableTold = new Set()
 }
 
+// 0.19.1: the repo's command patterns (<cwd>/.flowestra/expensive.json), read once per folder (at most 20 kept);
+// the ranTold lines (unit ran-command not verified, told once per delivery.writes); the coalesced ledger save.
+const PATTERNS_CAP = 20
+const patternsByCwd = new Map<string, ExtraPatterns>()
+const ranTold = new Map<string, number>()
+const SAVE_EVERY_MS = 2000
+let lastSaveAt = -Infinity
+let saveDirty = false
+let saveTimer: { cancel: () => void } | null = null
+
 function resetDiscipline(): void {
+  patternsByCwd.clear()
+  ranTold.clear()
+  saveDirty = false
+  if (saveTimer) {
+    try {
+      saveTimer.cancel()
+    } catch {
+      // nothing to stop
+    }
+  }
+  saveTimer = null
   spawnCwds.clear()
   resetDelivery()
   ledger = newLedger()
@@ -1859,15 +1885,24 @@ async function boardToolUpdate($: EngineInterface, change: BoardUpdate, line: st
   const resumed = stored
   // the task the update named, else the one active before it ('' = none): where its characters are counted
   const sentKey = applied.taskId ?? before.taskId ?? ''
+  let ranLines: string[] = []
+  let ranToldNow: Array<[string, number]> = []
   const settled = await changeAndSettle(
     $,
-    b => applyBoardSent(applyBoardUpdate(resumed !== null && slotOf(b, resumed.taskId) === null ? openTask(b, resumed, at) : b, applied, at, deliveryModeNow), sentKey, chars),
+    b => {
+      const applied1 = applyBoardSent(applyBoardUpdate(resumed !== null && slotOf(b, resumed.taskId) === null ? openTask(b, resumed, at) : b, applied, at, deliveryModeNow), sentKey, chars)
+      ranLines = []
+      ranToldNow = []
+      return verifyRan(applied1, ranLines, ranToldNow)
+    },
     at,
   )
   const after = await read($, boardAtom)
   const entered = after.taskId !== null && after.taskId !== before.taskId
   const lines = [summaryLine(line, change, before, after)]
   lines.push(...answerLines(change, before, after, settled))
+  lines.push(...ranLines)
+  for (const [k, w] of ranToldNow) ranTold.set(k, w)
   if (entered) lines.push(...(await stateBlock($, after, at)))
   const warning = await otherSessionLine($, after, at)
   if (warning !== null) lines.push(warning)
@@ -1879,6 +1914,36 @@ async function boardToolUpdate($: EngineInterface, change: BoardUpdate, line: st
       ? tracked === '' ? lines[0]! : `${lines[0]} | ${tracked}`
       : [...lines, ...(tracked === '' ? [] : [tracked])].join('\n')
   return { text: gate === '' ? text : `${text}\n${gate}` }
+}
+
+/**
+ * 0.19.1 (C2): the no-tier check units that declare `ran` and are done. A passing run of that exact command since the
+ * last source change (verifiedRun) marks the unit verified; otherwise one answer line, told once per delivery.writes.
+ * Never throws: an error leaves the board as it was.
+ */
+function verifyRan(board: Board, lines: string[], told: Array<[string, number]>): Board {
+  try {
+    const taskId = board.taskId
+    if (taskId === null) return board
+    const slot = slotOf(board, taskId)
+    const writes = slot?.delivery?.writes
+    if (!slot || writes === undefined) return board
+    const verified = slot.delivery?.verified
+    let next = board
+    for (const u of slot.units) {
+      if (u.tier !== null || u.check === undefined || !u.proves || u.proves.length === 0 || u.ran === undefined || u.declared !== 'done') continue
+      if (verified?.[u.id] === writes) continue
+      if (verifiedRun(ledger, 'main', u.ran)) {
+        next = markVerified(next, taskId, u.id)
+      } else if (ranTold.get(`${taskId}|${u.id}`) !== writes) {
+        told.push([`${taskId}|${u.id}`, writes])
+        lines.push(`unit ${u.id}: no passing run of its ran command since the last source change was seen; it counts as self-declared`)
+      }
+    }
+    return next
+  } catch {
+    return board
+  }
 }
 
 async function onSpawn($: EngineInterface, seen: SpawnSeen): Promise<void> {
@@ -2191,6 +2256,76 @@ function callTaskOf(board: Board, taskId: string | null): CallTask | null {
   }
 }
 
+/** The repo's extra command patterns for a folder (C4): read once, cached (20 folders at most); none when missing or unreadable. */
+async function patternsOf($: EngineInterface, cwd: string): Promise<ExtraPatterns | undefined> {
+  const known = patternsByCwd.get(cwd)
+  if (known !== undefined) return known
+  let found: ExtraPatterns = {}
+  try {
+    found = parsePatterns(String(await $.fs.read(`${cwd.replace(/\/+$/, '')}/.flowestra/expensive.json`)))
+  } catch {
+    found = {}
+  }
+  if (patternsByCwd.size >= PATTERNS_CAP) patternsByCwd.delete(patternsByCwd.keys().next().value as string)
+  patternsByCwd.set(cwd, found)
+  return Object.keys(found).length > 0 ? found : undefined
+}
+
+/** The git tree fingerprint of a folder (C1); undefined on any failure, non-zero exit or truncation. */
+async function gitTree($: EngineInterface, cwd: string): Promise<string | undefined> {
+  try {
+    const out: string[] = []
+    for (const argv of [['git', 'rev-parse', 'HEAD'], ['git', 'diff', 'HEAD', '--no-color', '--no-ext-diff'], ['git', 'ls-files', '-o', '--exclude-standard']]) {
+      const r = await $.process.run(argv, { cwd, timeoutMs: 3000 })
+      if (r.exitCode !== 0 || r.isStdoutTruncated === true || typeof r.stdout !== 'string') return undefined
+      out.push(r.stdout)
+    }
+    return treeFingerprint(out[0]!, out[1]!, out[2]!)
+  } catch {
+    return undefined
+  }
+}
+
+/** True when X2 may hold a rerun of this call: a build or suite, or a command the ledger has measured or recorded as X2. */
+function wantsTree(call: CallInfo): boolean {
+  const input = call.input as { command?: unknown; run_in_background?: unknown } | null | undefined
+  if (call.tool !== 'Bash' || input?.run_in_background === true || !call.cwd || typeof input?.command !== 'string') return false
+  const cmd = input.command.trim().replace(/\s+/g, ' ')
+  if (cmd === '') return false
+  const cls = commandClass(cmd, call.extra)
+  if (cls === 'build' || cls === 'suite') return true
+  if (ledger.entries.has(`x|${call.cwd}|${cmd}`)) return true
+  const r = ledger.entries.get(`r|${call.agent}|${cmd}`) as { dur?: unknown } | undefined
+  return typeof r?.dur === 'number' && r.dur >= 60_000
+}
+
+/** Saves the ledger to session state; a failure is ignored. */
+async function saveGuard($: EngineInterface): Promise<void> {
+  saveDirty = false
+  saveTimer = null
+  try {
+    lastSaveAt = await now($)
+    const saved = saveLedger(ledger)
+    await update($, guardAtom, () => saved)
+  } catch {
+    // the ledger is kept in memory only until the next save
+  }
+}
+
+/** Coalesced save (C3): at once when 2 s have passed since the last, else one timer through $.clock. */
+async function scheduleGuardSave($: EngineInterface): Promise<void> {
+  if (saveTimer !== null) return
+  saveDirty = true
+  const wait = SAVE_EVERY_MS - ((await now($)) - lastSaveAt)
+  if (wait <= 0) {
+    await saveGuard($)
+    return
+  }
+  saveTimer = $.clock.after(wait, () => {
+    saveGuard($).catch(() => undefined)
+  })
+}
+
 /**
  * The tool-call guard around a call (B1, P1, P2, M1-M6, P3, C3): beforeCall may deny the call; afterCall
  * records it, may add context lines and, for a read-only MCP transport, timeout or conflict failure, asks
@@ -2202,6 +2337,7 @@ async function guardedCall($: EngineInterface, e: ToolCallInput, next: Next<'too
   const tool = String(e.tool)
   let call: CallInfo | null = null
   let hold: BeforeResult | null = null
+  let treeWanted = false
   try {
     const start = await now($)
     const board = await read($, boardAtom)
@@ -2220,6 +2356,15 @@ async function guardedCall($: EngineInterface, e: ToolCallInput, next: Next<'too
       if (typeof cwd === 'string' && cwd !== '') call.cwd = cwd
       const task = callTaskOf(board, board.taskId)
       if (task !== null) call.task = task
+    }
+    if (call.cwd !== undefined) {
+      const extra = await patternsOf($, call.cwd)
+      if (extra !== undefined) call.extra = extra
+    }
+    if (wantsTree(call)) {
+      treeWanted = true
+      const before = await gitTree($, call.cwd as string)
+      if (before !== undefined) call.tree = before
     }
     hold = beforeCall(ledger, call, start)
   } catch {
@@ -2244,6 +2389,11 @@ async function guardedCall($: EngineInterface, e: ToolCallInput, next: Next<'too
   const lines: string[] = []
   if (call !== null) {
     try {
+      if (treeWanted) {
+        const after = await gitTree($, call.cwd as string)
+        if (after !== undefined) call.tree = after
+        else delete call.tree
+      }
       for (let attempts = 0; attempts < 3; attempts++) {
         const denied = latest.deny !== undefined
         const result: CallResult = {
@@ -2269,6 +2419,9 @@ async function guardedCall($: EngineInterface, e: ToolCallInput, next: Next<'too
         }
         await auditLine($, done.audit)
         if (done.context !== null) lines.push(done.context)
+        if (tool === 'Bash' || tool === 'Edit' || tool === 'Write' || tool === 'NotebookEdit' || (isMcpTool(tool) && (result.isError || result.denied))) {
+          await scheduleGuardSave($).catch(() => undefined)
+        }
         // 0.19.0: the call's effects on its task's counters (source write, expensive or blocking start), one write
         const taskId = call.task?.id
         if (taskId !== undefined && (done.sourceWrite === true || (done.started !== undefined && done.started !== null))) {
@@ -2344,6 +2497,11 @@ export const register: Register = (on, options) => {
     gateNoticed = false
     resetDiscipline()
     try {
+      const rawG = await read($, guardAtom);  ledger = loadLedger(rawG) // 0.19.1: a reload keeps the guard ledger; a new session's state is empty
+    } catch {
+      ledger = newLedger()
+    }
+    try {
       const at = await now($)
       gateMirror = emptyHealth(at)
       await update($, gateAtom, () => emptyHealth(at))
@@ -2367,6 +2525,14 @@ export const register: Register = (on, options) => {
 
   on('session.end', async ($, e, next) => {
     const ended = await next(e)
+    try {
+      if (saveDirty) {
+        if (saveTimer) saveTimer.cancel()
+        await saveGuard($) // 0.19.1: a pending ledger save is written before the session goes
+      }
+    } catch {
+      // the save is ignored
+    }
     try {
       if (e.reason === 'clear') await onClear($)
       else stopClock()

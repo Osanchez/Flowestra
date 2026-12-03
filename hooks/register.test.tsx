@@ -95,6 +95,9 @@ type World = {
   gate: GateHealth | null // the gate's health as last stored (0.11.0)
   uiLogs: string[] // every $.ui.log line, in order
   commands: any[] // every $.command.register input, in order (0.11.0)
+  guardSaves: number // 0.19.1: state.set calls for the guard ledger
+  failGuardSaves: number // 0.19.1: how many of the first guard saves throw
+  patternReads: number // 0.19.1: fs.read calls for a patterns file
 }
 
 const SONNET = 'claude-sonnet-5-5'
@@ -119,6 +122,10 @@ function engine(on: any, w: World) {
   on('state.set', async (_: any, e: any, next: any) => {
     if (w.failWrites) throw new Error('store is down')
     if (w.failLogWrites && e.key === 'log') throw new Error('log store is down')
+    if (e.key === 'guard') {
+      w.guardSaves += 1
+      if (w.guardSaves <= w.failGuardSaves) throw new Error('store is down')
+    }
     if (w.boardGate !== null && e.key === 'board') {
       const gate = w.boardGate
       w.boardGate = null
@@ -178,6 +185,7 @@ function engine(on: any, w: World) {
     return { value: undefined }
   })
   on('fs.read', (_: any, e: any) => {
+    if (String(e.path).endsWith('/.flowestra/expensive.json')) w.patternReads += 1
     if (!(e.path in w.files)) throw new Error(`ENOENT: ${e.path}`)
     return { value: w.files[e.path] }
   })
@@ -241,7 +249,7 @@ function world(over: Partial<World> = {}): World {
     panes: [], placeOnOpen: true, opens: 0, list: [], listCalls: 0, board: null, live: null, detail: null, ui: null, log: null,
     liveWrites: 0, animWrites: 0, failWrites: false, failLogWrites: false, spawnCalls: 0, spawnModel: null, corruptBoard: false, hollowBoard: false, oldLive: false, uiOld: false, reads: [],
     boardGate: null, units: [], registered: [], files: {}, fsWrites: [], failFsWrite: false, failExists: false, env: { HOME },
-    mtimes: {}, root: '/work/main', repo: null, failJournal: false, spawned: [], ghosts: [], gate: null, uiLogs: [], commands: [],
+    mtimes: {}, root: '/work/main', repo: null, failJournal: false, spawned: [], ghosts: [], gate: null, uiLogs: [], commands: [], guardSaves: 0, failGuardSaves: 0, patternReads: 0,
     ...over,
   }
 }
@@ -3328,4 +3336,158 @@ test('0.19.0: the runnable line is told once per task, though the state drops an
   expect(boardOf(w).delivery?.state).toBe('safe-to-run')
   expect(back.result).toContain('→ safe-to-run')
   expect(back.result).not.toContain('runnable:')
+})
+
+// ---------------------------------------------------------------- 0.19.1: tree fingerprint, ran, ledger, patterns
+
+const BUILD = { tool: 'Bash', command: 'npm run build', description: 'Blocking: build, expect it to pass' } as any
+
+/** A stub for $.process.run: every git call is recorded; `diff` is what `git diff` prints, `fail` makes every call exit 128. */
+function gitStub(on: any, st: { diff: string; fail: boolean; runs: { argv: string[]; init: any }[] }): void {
+  on('process.run', (_: any, e: any) => {
+    st.runs.push({ argv: [...e.argv], init: e.init })
+    if (st.fail) return { value: { exitCode: 128, stdout: '', stderr: 'not a git repository', isStdoutTruncated: false, isStderrTruncated: false } } as any
+    const out = e.argv[1] === 'rev-parse' ? 'abc123\n' : e.argv[1] === 'diff' ? st.diff : ''
+    return { value: { exitCode: 0, stdout: out, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } } as any
+  })
+}
+
+test('0.19.1: the git fingerprint is computed before and after a build or suite call, in its folder, and for no other call', async ($, on) => {
+  const w = world()
+  const st = { diff: '', fail: false, runs: [] as { argv: string[]; init: any }[] }
+  gitStub(on, st)
+  engine(on, w)
+  await start($)
+  await lightTask($, w)
+  await $.tool.call({ tool: 'Bash', command: 'ls', description: 'List' } as any)
+  await $.tool.call({ tool: 'Read', file_path: '/x' } as any)
+  await $.tool.call({ tool: 'Bash', command: 'npm run build', description: 'Build, expect it to pass', run_in_background: true } as any)
+  expect(st.runs).toEqual([])
+  await $.tool.call(BUILD)
+  expect(st.runs.map(r => r.argv.slice(1).join(' '))).toEqual([
+    'rev-parse HEAD', 'diff HEAD --no-color --no-ext-diff', 'ls-files -o --exclude-standard',
+    'rev-parse HEAD', 'diff HEAD --no-color --no-ext-diff', 'ls-files -o --exclude-standard',
+  ])
+  expect(st.runs[0]!.init).toMatchObject({ cwd: '/work/main', timeoutMs: 3000 })
+})
+
+test('0.19.1: X2 releases a build rerun when the git fingerprint changed with no Edit, and holds it when it did not', async ($, on) => {
+  const w = world()
+  const st = { diff: '', fail: false, runs: [] as { argv: string[]; init: any }[] }
+  gitStub(on, st)
+  engine(on, w)
+  await start($)
+  await lightTask($, w)
+  await $.tool.call(BUILD)
+  const held: any = await $.tool.call(BUILD)
+  expect(held.deny).toContain('no source file has changed since')
+  st.diff = 'diff --git a/x b/x\n+changed outside Claude Code\n' // an edit made by hand, not by an Edit call
+  const released: any = await $.tool.call(BUILD)
+  expect(released.deny).toBeUndefined()
+})
+
+test('0.19.1: a failed git call leaves no fingerprint: the rerun is held as in 0.19.0', async ($, on) => {
+  const w = world()
+  const st = { diff: '', fail: true, runs: [] as { argv: string[]; init: any }[] }
+  gitStub(on, st)
+  engine(on, w)
+  await start($)
+  await lightTask($, w)
+  await $.tool.call(BUILD)
+  st.diff = 'changed'
+  const held: any = await $.tool.call(BUILD)
+  expect(held.deny).toContain('no source file has changed since')
+})
+
+test('0.19.1: a git call that cannot start (rejects) is the same as a failed one', async ($, on) => {
+  const w = world()
+  on('process.run', () => {
+    throw new Error('spawn git ENOENT')
+  })
+  engine(on, w)
+  await start($)
+  await lightTask($, w)
+  await $.tool.call(BUILD)
+  const held: any = await $.tool.call(BUILD)
+  expect(held.deny).toContain('no source file has changed since')
+})
+
+/** A no-tier check unit the orchestrator carries out itself, with the command it ran. */
+const ranUnit = (id: string, ran: string, declared = 'done'): Record<string, unknown> => ({ id, label: `Check ${id}`, wave: 1, declared, check: 'targeted', proves: ['regression'], ran })
+
+test('0.19.1: a unit whose ran command passed since the last source change is marked verified; an unverified one is told once', async ($, on) => {
+  const w = world()
+  const st = { diff: '', fail: true, runs: [] as { argv: string[]; init: any }[] }
+  gitStub(on, st)
+  engine(on, w)
+  await start($)
+  await declare($, w, [unit('i'), ranUnit('v', 'npm test', 'pending'), ranUnit('n', 'npm run lint-all', 'pending')], { task: 'Ship it', phase: 'executing' })
+  await $.tool.call({ tool: 'Bash', command: 'npm test', description: 'Blocking: full suite, expect all pass' } as any)
+  const r: any = await declare($, w, [ranUnit('v', 'npm test'), ranUnit('n', 'npm run lint-all')])
+  expect(boardOf(w).delivery?.verified).toEqual({ v: boardOf(w).delivery?.writes })
+  expect(r.result).toContain('unit n: no passing run of its ran command since the last source change was seen; it counts as self-declared')
+  expect(r.result).not.toContain('unit v:')
+  const again: any = await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, wave: 2 } as any)
+  expect(again.result).not.toContain('unit n:')
+  // a source write changes delivery.writes: the line is told again
+  await $.tool.call({ tool: 'Edit', file_path: '/work/main/src/a.ts', old_string: 'a', new_string: 'b' } as any)
+  const later: any = await declare($, w, [ranUnit('n', 'npm run lint-all')])
+  expect(later.result).toContain('unit n: no passing run')
+  expect(later.result).toContain('unit v: no passing run') // the passing run no longer follows the last source change
+})
+
+test('0.19.1: the guard ledger is saved to session state and restored by session.start after a reload', async ($, on) => {
+  const w = world()
+  const st = { diff: '', fail: true, runs: [] as { argv: string[]; init: any }[] }
+  gitStub(on, st)
+  const clock = engine(on, w)
+  await start($)
+  await lightTask($, w)
+  await $.tool.call({ tool: 'Bash', command: 'ls', description: 'List' } as any)
+  expect(w.guardSaves).toBe(1) // the first save is at once
+  await $.tool.call({ tool: 'Bash', command: 'pwd', description: 'Where' } as any)
+  await $.tool.call(BUILD)
+  expect(w.guardSaves).toBe(1) // coalesced: one timer for the two
+  await clock.advance(2500)
+  expect(w.guardSaves).toBe(2)
+  // a reload: the module's memory is gone, the session state is not
+  await start($)
+  const held: any = await $.tool.call(BUILD)
+  expect(held.deny).toContain('no source file has changed since')
+})
+
+test('0.19.1: a failed ledger save is ignored; session.end writes a pending save', async ($, on) => {
+  const w = world({ failGuardSaves: 1 })
+  engine(on, w)
+  await start($)
+  const first: any = await $.tool.call({ tool: 'Bash', command: 'ls', description: 'List' } as any)
+  expect(first.result).toBe('ran')
+  await $.tool.call({ tool: 'Bash', command: 'pwd', description: 'Where' } as any)
+  expect(w.guardSaves).toBe(1)
+  await $.session.end({ reason: 'exit', sessionId: 's1' } as any)
+  expect(w.guardSaves).toBe(2)
+})
+
+test('0.19.1: the repo patterns file makes a custom command a build, read once per folder', async ($, on) => {
+  const w = world({ files: { '/work/main/.flowestra/expensive.json': JSON.stringify({ build: ['^make everything'] }) } })
+  engine(on, w)
+  await start($)
+  await lightTask($, w)
+  const make = { tool: 'Bash', command: 'make everything now', description: 'Blocking: build, expect it to pass' } as any
+  await $.tool.call(make)
+  const held: any = await $.tool.call(make)
+  expect(held.deny).toContain('no source file has changed since')
+  expect(w.patternReads).toBe(1)
+})
+
+test('0.19.1: without a patterns file the same command is no build, and a missing file is read once too', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await lightTask($, w)
+  const make = { tool: 'Bash', command: 'make everything now', description: 'Blocking: build, expect it to pass' } as any
+  await $.tool.call(make)
+  const again: any = await $.tool.call(make)
+  expect(again.deny).toBeUndefined()
+  expect(w.patternReads).toBe(1)
 })
