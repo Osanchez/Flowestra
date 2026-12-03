@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import type { TaskSlot, Unit } from '../types'
+import type { Delivery, TaskSlot, Unit } from '../types'
 import {
   CONTEXT_ITEM_CAP, CONTEXT_TOTAL_CAP, ENTRY_SPLIT_BYTES, INDEX_LINE_MAX,
   auditPath, auditTaskPart, buildEntry, configRoot, contextLine, entryContext, entryName, entryPath, escapeSections, extractContext,
@@ -304,6 +304,97 @@ describe('state.md and state.json', () => {
       JSON.stringify({ ...good, slot: { ...slot(), activeAt: 'now' } }),
     ]
     for (const t of bad) expect(parseStateJson(t)).toBeNull()
+  })
+})
+
+const delivery = (over: Partial<Delivery> = {}): Delivery => ({
+  mode: 'experimental', modeAt: 10, state: 'buildable', stateAt: 20,
+  used: { investigations: 1, reviews: 0, remediation: 2, expensive: 3, blocking: 0, nested: 0 },
+  grants: { remediation: 1 }, exhausted: { expensive: 30 }, writes: 4, ...over,
+})
+const finding = { id: 'f1', class: 'correction' as const, note: 'n', blocks: ['u1'], state: 'open' as const, at: 5 }
+const fresh = () => slot({
+  units: [unit({ check: 'integration', proves: ['build', 'critical'], onPath: { why: 'w', alternative: 'a' }, remedies: 'f1', justify: { finding: 'f1', reason: 'r' } })],
+  findings: [{ ...finding, cause: 'introduced', decision: 'isolate', decidedAt: 6, remedied: 1, grants: 1, closedAt: 7 }],
+  delivery: delivery({ selfDeclared: true, run: 'npm start', limits: 'f1 isolated', shortfall: { reason: 'out of time', at: 40 } }),
+})
+const tampered = (patch: (s: Record<string, unknown>) => void): TaskSlot | null => {
+  const j = JSON.parse(stateJson(input(fresh()))) as { slot: Record<string, unknown> }
+  patch(j.slot)
+  return parseStateJson(JSON.stringify(j))
+}
+
+describe('0.19.0 delivery in the journal', () => {
+  test('delivery round-trips through state.json', () => {
+    expect(parseStateJson(stateJson(input(fresh())))).toEqual(fresh())
+    const minimal = slot({ delivery: delivery({ grants: {}, exhausted: {} }) })
+    expect(parseStateJson(stateJson(input(minimal)))).toEqual(minimal)
+  })
+  test('a 0.18.0 state.json reads unchanged', () => {
+    const old = slot({ findings: [{ id: 'f0', class: 'relevant', note: 'x', blocks: [], state: 'resolved', at: 1, settledBy: ['u1'] }], objective: 'o' })
+    const back = parseStateJson(stateJson(input(old)))
+    expect(back).toEqual(old)
+    expect(back).not.toHaveProperty('delivery')
+  })
+  test('a malformed delivery is dropped and the slot kept', () => {
+    for (const bad of [null, 'x', {}, { ...delivery(), mode: 'fast' }, { ...delivery(), state: 'done' }, { ...delivery(), writes: 'n' },
+      { ...delivery(), used: { reviews: 'x' } }, { ...delivery(), grants: { bogus: 1 } }, { ...delivery(), shortfall: { reason: 1, at: 2 } }]) {
+      const back = tampered(s => { s['delivery'] = bad })
+      expect(back).not.toBeNull()
+      expect(back?.delivery).toBeUndefined()
+      expect(back?.units).toHaveLength(1)
+    }
+  })
+  test('delivery ends round-trips; a malformed ends is dropped and the delivery kept', () => {
+    const withEnds = slot({ delivery: { ...delivery(), ends: { u1: 3, 'check-2': 0 } } as Delivery })
+    expect(parseStateJson(stateJson(input(withEnds)))).toEqual(withEnds)
+    const tooMany = Object.fromEntries(Array.from({ length: 201 }, (_, i) => [`u${i}`, 1]))
+    for (const bad of [[1], 'x', { U1: 1 }, { u1: 'n' }, { u1: null }, { ['x'.repeat(33)]: 1 }, tooMany]) {
+      const back = tampered(s => { s['delivery'] = { ...delivery(), ends: bad } })
+      expect(back?.delivery?.mode).toBe('experimental')
+      expect(back?.delivery).not.toHaveProperty('ends')
+    }
+  })
+  test('a delivery with missing used keys reads them as 0', () => {
+    const back = tampered(s => { s['delivery'] = { ...delivery(), used: { reviews: 2 } } })
+    expect(back?.delivery?.used).toEqual({ investigations: 0, reviews: 2, remediation: 0, expensive: 0, blocking: 0, nested: 0 })
+  })
+  test('a malformed new unit field is dropped and the unit kept', () => {
+    const back = tampered(s => {
+      const u = (s['units'] as Record<string, unknown>[])[0] as Record<string, unknown>
+      u['proves'] = ['build', 'nope']; u['onPath'] = { why: 1 }; u['remedies'] = 5; u['justify'] = { reason: 7 }
+    })
+    const u = back?.units[0]
+    expect(u?.id).toBe('u1')
+    expect(u?.check).toBe('integration')
+    for (const k of ['proves', 'onPath', 'remedies', 'justify'] as const) expect(u).not.toHaveProperty(k)
+  })
+  test('a malformed new finding field is dropped and the finding kept', () => {
+    const back = tampered(s => {
+      const f = (s['findings'] as Record<string, unknown>[])[0] as Record<string, unknown>
+      f['cause'] = 'bad'; f['decision'] = 'bad'; f['decidedAt'] = 'x'; f['remedied'] = null; f['grants'] = {}; f['closedAt'] = NaN
+    })
+    expect(back?.findings).toEqual([finding])
+  })
+  test('state.md is byte-identical to 0.18.0 without the new data', () => {
+    const t = stateMd(input(slot({ findings: [{ id: 'f0', class: 'relevant', note: 'x', blocks: ['u1'], state: 'open', at: 1 }] })))
+    expect(t.endsWith('newest entries:\n/1\n/2\n/3\n/4\n/5\n\nfindings:\nf0 | relevant | open | blocks u1 | x\n')).toBe(true)
+    expect(t).not.toContain('delivery:')
+  })
+  test('state.md carries the delivery lines and the cause and decision', () => {
+    const t = stateMd(input(fresh()))
+    expect(t).toContain('f1 | correction | open | blocks u1 | n | introduced | isolate\n')
+    expect(t.endsWith(
+      '\n\ndelivery: experimental · buildable (self-declared) · done needs safe-to-run\n' +
+      'budgets: investigations 1/2 reviews 0/1 remediation 2/6 expensive 3/6 blocking 0/2 nested 0/4\n' +
+      'run: npm start\nlimits: f1 isolated\nshortfall: out of time\n',
+    )).toBe(true)
+  })
+  test('state.md budgets follow the scale; no run or limits read as a dash; no shortfall line', () => {
+    const t = stateMd({ ...input(slot({ delivery: delivery({ mode: 'standard', grants: {}, exhausted: {} }) })), budgetScale: 'tight' })
+    expect(t).toContain('delivery: standard · buildable · done needs validated\n')
+    expect(t).toContain('budgets: investigations 1/2 reviews 0/1 remediation 2/3 expensive 3/5 blocking 0/2 nested 0/4\nrun: -\nlimits: -\n')
+    expect(t).not.toContain('shortfall')
   })
 })
 

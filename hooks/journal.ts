@@ -3,7 +3,12 @@
 // id and file text comes in as an argument, and every result is a string or plain
 // data. register.tsx does the reading and writing; this file decides what is said.
 
-import type { Budget, CheckScope, Delegate, Finding, Investigate, Phase, TaskKind, TaskSlot, Tier, Unit, Verdict } from '../types'
+import type {
+  Budget, BudgetName, Cause, CheckScope, Decision, Delegate, Delivery, DeliveryMode, DeliveryState, Finding, Investigate, Justify, OnPath, Phase,
+  Proof, TaskKind, TaskSlot, Tier, Unit, Verdict,
+} from '../types'
+import { BUDGET_NAMES, limitOf, requiredState } from './delivery'
+import type { BudgetScale } from './delivery'
 
 // ---------------------------------------------------------------- constants
 
@@ -499,6 +504,7 @@ export type StateInput = {
   unitStates: Record<string, string>     // unit id -> its state (pending, running, done, ...)
   latestEntries: Record<string, string>  // unit id -> path of its newest entry
   recentEntries: string[]                // newest first; the five newest are written
+  budgetScale?: BudgetScale              // the deliveryBudgets setting, for the budget limits (default 'default')
 }
 
 const STATE_SHAPE = 'state-1'
@@ -530,7 +536,22 @@ export function stateMd(s: StateInput): string {
   const findings = t.findings ?? []
   if (findings.length > 0) {
     lines.push('', 'findings:')
-    for (const f of findings) lines.push(`${f.id} | ${f.class} | ${f.state} | blocks ${f.blocks.join(',') || '-'} | ${f.note}`)
+    for (const f of findings) {
+      const more = f.cause !== undefined || f.decision !== undefined ? ` | ${f.cause ?? '-'} | ${f.decision ?? '-'}` : ''
+      lines.push(`${f.id} | ${f.class} | ${f.state} | blocks ${f.blocks.join(',') || '-'} | ${f.note}${more}`)
+    }
+  }
+  const d = t.delivery
+  if (d !== undefined) {
+    const scale = s.budgetScale ?? 'default'
+    lines.push(
+      '',
+      `delivery: ${d.mode} · ${d.state}${d.selfDeclared === true ? ' (self-declared)' : ''} · done needs ${requiredState(d.mode)}`,
+      `budgets: ${BUDGET_NAMES.map(n => `${n} ${d.used[n]}/${limitOf(d.mode, scale, n, d.grants)}`).join(' ')}`,
+      `run: ${dash(d.run)}`,
+      `limits: ${dash(d.limits)}`,
+    )
+    if (d.shortfall !== undefined) lines.push(`shortfall: ${dash(d.shortfall.reason)}`)
   }
   return `${lines.join('\n')}\n`
 }
@@ -566,9 +587,16 @@ const KINDS: readonly TaskKind[] = [
 const VERDICTS: readonly Verdict[] = ['accepted', 'rejected']
 const DECLARED: readonly ('pending' | 'done' | 'failed')[] = ['pending', 'done', 'failed']
 
-const FINDING_CLASSES: readonly Finding['class'][] = ['blocking', 'relevant', 'deferred', 'unverified']
+const FINDING_CLASSES: readonly Finding['class'][] = ['blocking', 'correction', 'relevant', 'deferred', 'unverified']
 const FINDING_STATES: readonly Finding['state'][] = ['open', 'resolved', 'unresolved']
 const CHECKS: readonly CheckScope[] = ['targeted', 'integration', 'full']
+const MODES: readonly DeliveryMode[] = ['experimental', 'standard', 'production']
+const DSTATES: readonly DeliveryState[] = ['none', 'implemented', 'buildable', 'safe-to-run', 'validated', 'production-ready']
+const PROOFS: readonly Proof[] = ['build', 'critical', 'regression', 'release']
+const CAUSES: readonly Cause[] = ['introduced', 'pre-existing', 'environmental', 'infra', 'test-assumption', 'out-of-scope']
+const DECISIONS: readonly Decision[] = ['isolate', 'defer', 'escalate']
+const UNIT_ID = /^[a-z0-9][a-z0-9-]{0,31}$/
+const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
 const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v)
 
 function readBudget(v: unknown): Budget | null {
@@ -607,6 +635,13 @@ function readFinding(v: unknown): Finding | null {
   const out: Finding = { id, class: cls, note, blocks: [...blocks], state, at }
   const by = v['settledBy']
   if (Array.isArray(by) && by.every(isStr)) out.settledBy = [...by]
+  // 0.19.0 fields: kept when well formed, dropped (never the finding) when not.
+  if (oneOf(v['cause'], CAUSES)) out.cause = v['cause']
+  if (oneOf(v['decision'], DECISIONS)) out.decision = v['decision']
+  for (const k of ['decidedAt', 'remedied', 'grants', 'closedAt'] as const) {
+    const n = v[k]
+    if (isNum(n)) out[k] = n
+  }
   return out
 }
 
@@ -646,7 +681,69 @@ function readUnit(v: unknown): Unit | null {
   if (investigate !== null) unit.investigate = investigate
   const delegate = readDelegate(v['delegate'])
   if (delegate !== null) unit.delegate = delegate
+  // 0.19.0 fields: same rule.
+  const proves = v['proves']
+  if (Array.isArray(proves) && proves.length >= 1 && proves.length <= 4 && proves.every(p => oneOf(p, PROOFS)) && new Set(proves).size === proves.length) {
+    unit.proves = [...(proves as Proof[])]
+  }
+  const onPath = v['onPath']
+  if (isObj(onPath) && isStr(onPath['why']) && isStr(onPath['alternative'])) {
+    const o: OnPath = { why: onPath['why'], alternative: onPath['alternative'] }
+    unit.onPath = o
+  }
+  if (isStr(v['remedies'])) unit.remedies = v['remedies']
+  const justify = v['justify']
+  if (isObj(justify) && isStr(justify['reason']) && (justify['finding'] === undefined || isStr(justify['finding']))) {
+    const j: Justify = justify['finding'] === undefined ? { reason: justify['reason'] } : { finding: justify['finding'], reason: justify['reason'] }
+    unit.justify = j
+  }
   return unit
+}
+
+function readCounts(v: unknown, missingIsZero: boolean): Partial<Record<BudgetName, number>> | null {
+  if (!isObj(v)) return null
+  const out: Partial<Record<BudgetName, number>> = {}
+  for (const k of Object.keys(v)) if (!oneOf(k, BUDGET_NAMES)) return null
+  for (const n of BUDGET_NAMES) {
+    const x = v[n]
+    if (x === undefined) {
+      if (missingIsZero) out[n] = 0
+    } else if (isNum(x)) out[n] = x
+    else return null
+  }
+  return out
+}
+
+/** A well-formed `delivery` record, or null (the slot is then kept without it). */
+function readDelivery(v: unknown): Delivery | null {
+  if (!isObj(v)) return null
+  const { mode, modeAt, state, stateAt, writes } = v
+  if (!oneOf(mode, MODES) || !oneOf(state, DSTATES) || !isNum(modeAt) || !isNum(stateAt) || !isNum(writes)) return null
+  const used = readCounts(v['used'], true)
+  const grants = readCounts(v['grants'], false)
+  const exhausted = readCounts(v['exhausted'], false)
+  if (used === null || grants === null || exhausted === null) return null
+  const out: Delivery = { mode, modeAt, state, stateAt, used: used as Record<BudgetName, number>, grants, exhausted, writes }
+  for (const k of ['selfDeclared', 'run', 'limits'] as const) {
+    const x = v[k]
+    if (x === undefined) continue
+    if (k === 'selfDeclared' ? typeof x !== 'boolean' : !isStr(x)) return null
+    ;(out as Record<string, unknown>)[k] = x
+  }
+  const sf = v['shortfall']
+  if (sf !== undefined) {
+    if (!isObj(sf) || !isStr(sf['reason']) || !isNum(sf['at'])) return null
+    out.shortfall = { reason: sf['reason'], at: sf['at'] }
+  }
+  // ends (B7): unit id -> delivery writes when it ended; malformed drops only this field.
+  const ends = v['ends']
+  if (isObj(ends)) {
+    const keys = Object.keys(ends)
+    if (keys.length <= 200 && keys.every(k => UNIT_ID.test(k) && isNum(ends[k]))) {
+      ;(out as Record<string, unknown>)['ends'] = Object.fromEntries(keys.map(k => [k, ends[k]]))
+    }
+  }
+  return out
 }
 
 function readSlot(v: unknown): TaskSlot | null {
@@ -666,6 +763,8 @@ function readSlot(v: unknown): TaskSlot | null {
   const findings = readFindings(v['findings'])
   if (findings !== null) slot.findings = findings
   if (strOrNull(v['objective']) && v['objective'] !== undefined) slot.objective = v['objective']
+  const delivery = readDelivery(v['delivery'])
+  if (delivery !== null) slot.delivery = delivery
   return slot
 }
 
