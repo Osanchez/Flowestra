@@ -11,8 +11,13 @@ import {
   commandClass,
   errorKey,
   newLedger,
+  loadLedger,
   overlap,
+  parsePatterns,
+  saveLedger,
   stableHash,
+  treeFingerprint,
+  verifiedRun,
   type CallInfo,
   type CallResult,
   type McpCategory,
@@ -684,5 +689,148 @@ describe('started', () => {
     const l = newLedger()
     expect(afterCall(l, bash('node slow.js', { start: T0 }), ok('x', 'unset'), T0 + 70 * S).started).toBeNull()
     expect(afterCall(l, bash('node slow.js', { start: T0 + 100 * S }), ok('x', 'unset'), T0 + 101 * S).started).toBe('expensive')
+  })
+})
+
+describe('0.19.1 C1 tree fingerprint', () => {
+  const run = (l: ReturnType<typeof newLedger>, cmd: string, extra: Partial<CallInfo> = {}) =>
+    afterCall(l, bash(cmd, { start: T0, cwd: '/repo', agent: 'a1', ...extra }), ok('out', 'unset'), T0 + 12 * S)
+  const held = (l: ReturnType<typeof newLedger>, extra: Partial<CallInfo> = {}) => beforeCall(l, bash('make', { agent: 'a2', cwd: '/repo', ...extra }), T0 + 40 * S)?.kind ?? null
+  test('treeFingerprint is 8 hex chars and changes with any part', () => {
+    const f = treeFingerprint('h', 'd', 'u')
+    expect(f).toMatch(/^[0-9a-f]{8}$/)
+    expect(f).toBe(treeFingerprint('h', 'd', 'u'))
+    expect(treeFingerprint('h2', 'd', 'u')).not.toBe(f)
+    expect(treeFingerprint('h', 'd2', 'u')).not.toBe(f)
+    expect(treeFingerprint('h', 'd', 'u2')).not.toBe(f)
+    expect(treeFingerprint('hd', '', 'u')).not.toBe(treeFingerprint('h', 'd', 'u'))
+  })
+  test('X2 holds when sourceWrites and tree are both unchanged', () => {
+    const l = newLedger()
+    run(l, 'make', { tree: 'aaaaaaaa' })
+    expect(held(l, { tree: 'aaaaaaaa' })).toBe('rerun')
+  })
+  test('X2 releases when the tree differs although sourceWrites did not move', () => {
+    const l = newLedger()
+    run(l, 'make', { tree: 'aaaaaaaa' })
+    expect(held(l, { tree: 'bbbbbbbb' })).toBeNull()
+  })
+  test('X2 falls back to 0.19.0 when either tree is absent', () => {
+    const a = newLedger()
+    run(a, 'make')
+    expect(held(a, { tree: 'bbbbbbbb' })).toBe('rerun')
+    const b = newLedger()
+    run(b, 'make', { tree: 'aaaaaaaa' })
+    expect(held(b)).toBe('rerun')
+  })
+  test('X2 still releases on a source write even when the tree is equal', () => {
+    const l = newLedger()
+    run(l, 'make', { tree: 'aaaaaaaa' })
+    afterCall(l, { agent: 'main', tool: 'Edit', input: { file_path: '/repo/a.ts' } }, ok('done', 'unset'), T0 + 20 * S)
+    expect(held(l, { tree: 'aaaaaaaa' })).toBeNull()
+  })
+})
+
+describe('0.19.1 C2 verifiedRun', () => {
+  const ran = (l: ReturnType<typeof newLedger>, cmd: string, r: CallResult = ok('out', 'unset')) => afterCall(l, bash(cmd, { start: T0 }), r, T0 + 5 * S)
+  test('true for a passed run by that agent, with trimmed matching', () => {
+    const l = newLedger()
+    ran(l, 'npm test')
+    expect(verifiedRun(l, 'main', 'npm test')).toBe(true)
+    expect(verifiedRun(l, 'main', '  npm test  ')).toBe(true)
+    expect(verifiedRun(l, 'a1', 'npm test')).toBe(false)
+    expect(verifiedRun(l, 'main', 'npm tests')).toBe(false)
+    expect(verifiedRun(l, 'main', '   ')).toBe(false)
+  })
+  test('false after a source write', () => {
+    const l = newLedger()
+    ran(l, 'npm test')
+    afterCall(l, { agent: 'main', tool: 'Write', input: { file_path: '/repo/a.ts' } }, ok('done', 'unset'), T0 + 6 * S)
+    expect(verifiedRun(l, 'main', 'npm test')).toBe(false)
+    ran(l, 'npm test')
+    expect(verifiedRun(l, 'main', 'npm test')).toBe(true)
+  })
+  test('a docs write does not break it; a failed run is never verified', () => {
+    const l = newLedger()
+    ran(l, 'npm test')
+    afterCall(l, { agent: 'main', tool: 'Write', input: { file_path: '/repo/a.md' } }, ok('done', 'unset'), T0 + 6 * S)
+    expect(verifiedRun(l, 'main', 'npm test')).toBe(true)
+    const f = newLedger()
+    ran(f, 'npm test', bad('boom'))
+    expect(verifiedRun(f, 'main', 'npm test')).toBe(false)
+  })
+})
+
+describe('0.19.1 C3 saveLedger and loadLedger', () => {
+  test('round-trips through JSON, keeping counters and LRU order', () => {
+    const l = newLedger()
+    afterCall(l, bash('npm test', { start: T0 }), ok('out', 'unset'), T0 + 5 * S)
+    afterCall(l, mcp('mcp__srv__a'), bad('Method not found'), T0 + 6 * S)
+    const back = loadLedger(JSON.parse(JSON.stringify(saveLedger(l))))
+    expect([...back.entries.keys()]).toEqual([...l.entries.keys()])
+    expect(back.entries.size).toBe(l.entries.size)
+    expect({ ...back, entries: 0 }).toEqual({ ...l, entries: 0 })
+    expect(verifiedRun(back, 'main', 'npm test')).toBe(true)
+  })
+  test('a malformed value gives a fresh ledger', () => {
+    const fresh = newLedger()
+    const good = saveLedger(newLedger())
+    for (const v of [undefined, null, 5, 'x', [], {}, { ...good, entries: 'no' }, { ...good, writes: 'a' }, { ...good, seq: NaN }, { ...good, auditCapped: 1 }, { ...good, entries: [['k']] }, { ...good, entries: [[1, 2]] }]) {
+      expect(loadLedger(v)).toEqual(fresh)
+    }
+  })
+  test('loading keeps the LRU cap, dropping the oldest', () => {
+    const entries: [string, unknown][] = Array.from({ length: LEDGER_CAP + 20 }, (_, i) => [`k${i}`, i])
+    const back = loadLedger({ ...saveLedger(newLedger()), entries })
+    expect(back.entries.size).toBe(LEDGER_CAP)
+    expect(back.entries.has('k0')).toBe(false)
+    expect(back.entries.has(`k${LEDGER_CAP + 19}`)).toBe(true)
+  })
+})
+
+describe('0.19.1 C4 repository patterns', () => {
+  test('parsePatterns reads valid classes case-insensitively', () => {
+    const p = parsePatterns(JSON.stringify({ build: ['^just build'], suite: ['^just test'] }))
+    expect(p.build?.[0]?.test('JUST BUILD all')).toBe(true)
+    expect(p.suite?.length).toBe(1)
+  })
+  test('ignores bad JSON, non-objects, unknown keys and non-strings', () => {
+    expect(parsePatterns('{nope')).toEqual({})
+    expect(parsePatterns('[]')).toEqual({})
+    expect(parsePatterns('null')).toEqual({})
+    expect(parsePatterns(JSON.stringify({ deploy: ['x'], build: 'x' }))).toEqual({})
+    expect(parsePatterns(JSON.stringify({ build: [1, null, {}, 'ok'] })).build?.length).toBe(1)
+  })
+  test('ignores sources over 200 characters and regexes that do not compile', () => {
+    const p = parsePatterns(JSON.stringify({ build: ['a'.repeat(201), 'a'.repeat(200), '(unclosed', '['] }))
+    expect(p.build?.length).toBe(1)
+  })
+  test('keeps at most 50 patterns in all', () => {
+    const many = (n: string) => Array.from({ length: 40 }, (_, i) => `${n}${i}`)
+    const p = parsePatterns(JSON.stringify({ build: many('b'), suite: many('s') }))
+    expect((p.build?.length ?? 0) + (p.suite?.length ?? 0)).toBe(50)
+    expect(p.build?.length).toBe(40)
+    expect(p.suite?.length).toBe(10)
+  })
+  test('commandClass: built-ins win over extras; extras apply in class order; none leaves null', () => {
+    const extra = parsePatterns(JSON.stringify({ suite: ['^just'], build: ['^just'], inventory: ['^tally'], launch: ['^make'] }))
+    expect(commandClass('just go')).toBeNull()
+    expect(commandClass('just go', extra)).toBe('build')
+    expect(commandClass('tally all', extra)).toBe('inventory')
+    expect(commandClass('make', extra)).toBe('build')
+    expect(commandClass('echo hi', extra)).toBeNull()
+  })
+  test('CallInfo.extra reaches the rules and the X2 record', () => {
+    const extra = parsePatterns(JSON.stringify({ build: ['^just build'], invalidate: ['^just wipe'] }))
+    expect(beforeCall(newLedger(), bash('just wipe', { extra }), T0)?.kind).toBe('invalidate')
+    expect(beforeCall(newLedger(), bash('just wipe'), T0)).toBeNull()
+    const l = newLedger()
+    const call = (agent: string) => bash('just build', { agent, cwd: '/repo', extra, start: T0 })
+    expect(afterCall(l, call('a1'), ok('out', 'unset'), T0 + 5 * S).started).toBe('expensive')
+    expect(afterCall(l, call('a1'), ok('out', 'unset'), T0 + 6 * S).sourceWrite).toBe(false)
+    expect(beforeCall(l, call('a2'), T0 + 10 * S)?.kind).toBe('rerun')
+    const plain = newLedger()
+    afterCall(plain, bash('just build', { agent: 'a1', cwd: '/repo', start: T0 }), ok('out', 'unset'), T0 + 5 * S)
+    expect(beforeCall(plain, bash('just build', { agent: 'a2', cwd: '/repo' }), T0 + 10 * S)).toBeNull()
   })
 })

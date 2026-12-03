@@ -43,6 +43,8 @@ export type CallInfo = {
   budget?: BudgetView | null // subagent only: the root unit's budget state (B1)
   cwd?: string // spawn cwd of the agent; the session cwd for main (X2)
   task?: CallTask | null // the delivery task; absent or null skips X1, X4, X5, AS1b
+  tree?: string // git tree fingerprint (treeFingerprint); beforeCall: before the run, afterCall: after it
+  extra?: ExtraPatterns // the repository's own command patterns (parsePatterns)
 }
 
 export type CallResult = {
@@ -65,6 +67,9 @@ export type CallLedger = {
   auditCapped: boolean // the one cap line has been issued
 }
 
+/** Persisted form of a CallLedger (entries in LRU order). Declared here; types/index.d.ts may also export it. */
+export type SavedLedger = { entries: [string, unknown][]; writes: number; sourceWrites: number; seq: number; auditCount: number; auditCapped: boolean }
+
 export const LEDGER_CAP = 500
 export const AUDIT_CAP = 200
 const EXCERPT_CHARS = 160
@@ -78,6 +83,37 @@ const X2_WINDOW_MS = 4 * 60 * 60_000
 const LONG_REPORT = 3000
 
 export const newLedger = (): CallLedger => ({ entries: new Map(), writes: 0, sourceWrites: 0, seq: 0, auditCount: 0, auditCapped: false })
+
+// ---------------------------------------------------------------- C1 tree fingerprint, C3 save/load
+
+// head, diff, untracked: the stdout of git rev-parse HEAD, git diff HEAD and git ls-files -o --exclude-standard.
+export const treeFingerprint = (head: string, diff: string, untracked: string): string => stableHash(`${head}\0${diff}\0${untracked}`)
+
+// l: a ledger. Returns its plain, JSON-safe copy with entries in LRU order.
+export const saveLedger = (l: CallLedger): SavedLedger => ({
+  entries: [...l.entries.entries()],
+  writes: l.writes,
+  sourceWrites: l.sourceWrites,
+  seq: l.seq,
+  auditCount: l.auditCount,
+  auditCapped: l.auditCapped,
+})
+
+const count = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0
+
+// v: anything read back from session state. Returns the ledger it describes, or a fresh one when malformed.
+export const loadLedger = (v: unknown): CallLedger => {
+  if (!v || typeof v !== 'object') return newLedger()
+  const o = v as Record<string, unknown>
+  if (!Array.isArray(o.entries) || !count(o.writes) || !count(o.sourceWrites) || !count(o.seq) || !count(o.auditCount) || typeof o.auditCapped !== 'boolean') return newLedger()
+  const entries = new Map<string, unknown>()
+  for (const e of o.entries) {
+    if (!Array.isArray(e) || e.length !== 2 || typeof e[0] !== 'string') return newLedger()
+    entries.set(e[0], e[1])
+  }
+  while (entries.size > LEDGER_CAP) entries.delete(entries.keys().next().value as string)
+  return { entries, writes: o.writes, sourceWrites: o.sourceWrites, seq: o.seq, auditCount: o.auditCount, auditCapped: o.auditCapped }
+}
 
 // ---------------------------------------------------------------- helpers
 
@@ -243,13 +279,53 @@ const CLASSES: readonly (readonly [CmdClass, RegExp])[] = [
 const DOCKER_LAUNCH = /\bdocker(\s+compose)?\s+(up|run)\b/i
 const DOCKER_DETACHED = /(^|\s)(-\w*d\w*|--detach)(?=\s|$|=)/i
 
-// command: a Bash command line. Returns its class (first match wins, case-insensitive, whitespace collapsed) or null.
-export const commandClass = (command: string): CmdClass | null => {
+// ---------------------------------------------------------------- C4 repository patterns
+
+export type ExtraPatterns = Partial<Record<CmdClass, RegExp[]>>
+const EXTRA_ORDER: readonly CmdClass[] = ['invalidate', 'build', 'suite', 'launch', 'profile', 'inventory']
+const EXTRA_MAX_SOURCE = 200
+const EXTRA_MAX_TOTAL = 50
+
+// text: the contents of <cwd>/.flowestra/expensive.json. Returns its valid patterns (case-insensitive); never throws.
+export const parsePatterns = (text: string): ExtraPatterns => {
+  const out: ExtraPatterns = {}
+  let raw: unknown
+  try {
+    raw = JSON.parse(text)
+  } catch {
+    return out
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out
+  const o = raw as Record<string, unknown>
+  let total = 0
+  for (const cls of EXTRA_ORDER) {
+    const list = o[cls]
+    if (!Array.isArray(list)) continue
+    for (const src of list) {
+      if (total >= EXTRA_MAX_TOTAL) return out
+      if (typeof src !== 'string' || src.length === 0 || src.length > EXTRA_MAX_SOURCE) continue
+      let re: RegExp
+      try {
+        re = new RegExp(src, 'i')
+      } catch {
+        continue
+      }
+      ;(out[cls] ??= []).push(re)
+      total++
+    }
+  }
+  return out
+}
+
+// command: a Bash command line; extra: the repository's patterns. Returns its class (built-ins first, then extra in the order
+// invalidate, build, suite, launch, profile, inventory; case-insensitive, whitespace collapsed) or null.
+export const commandClass = (command: string, extra?: ExtraPatterns): CmdClass | null => {
   const c = command.trim().replace(/\s+/g, ' ')
   for (const [cls, re] of CLASSES) {
     if (cls === 'profile' && DOCKER_LAUNCH.test(c) && !DOCKER_DETACHED.test(c)) return 'launch'
     if (re.test(c)) return cls
   }
+  if (extra) for (const cls of EXTRA_ORDER) if (extra[cls]?.some((re) => re.test(c))) return cls
   return null
 }
 
@@ -265,8 +341,8 @@ const writePath = (call: CallInfo): string | null => {
 // ---------------------------------------------------------------- records
 
 type Recent = { textHash: string; end: number; ro: boolean }
-type Run = { end: number; dur: number; failed: boolean; writes: number }
-type XRun = { end: number; dur: number; failed: boolean; sourceWrites: number; agent: string }
+type Run = { end: number; dur: number; failed: boolean; writes: number; sourceWrites: number }
+type XRun = { end: number; dur: number; failed: boolean; sourceWrites: number; agent: string; tree?: string }
 type Failure = { n: number; key: string; category: McpCategory; argsHash: string; seq: number; end: number; text: string; holdUntil: number }
 type Timeout = { end: number; seq: number; text: string }
 
@@ -305,6 +381,7 @@ const heldRun = (l: CallLedger, call: CallInfo, cmd: string, cls: CmdClass | nul
   if (isBackground(call) || !call.cwd || !cmd || startsWith(call, 'Rerun')) return null
   const x = get<XRun>(l, xKey(call, cmd))
   if (!x || now - x.end >= X2_WINDOW_MS || x.sourceWrites !== l.sourceWrites) return null
+  if (x.tree && call.tree && x.tree !== call.tree) return null
   return cls === 'build' || cls === 'suite' || x.dur >= RERUN_MIN_MS || measuredLong(l, call, cmd) ? x : null
 }
 
@@ -312,7 +389,7 @@ const heldRun = (l: CallLedger, call: CallInfo, cmd: string, cls: CmdClass | nul
 // main-loop foreground expensive run passed AS1 on "Blocking:", 'expensive' for any other expensive start.
 const startedKind = (l: CallLedger, call: CallInfo): 'expensive' | 'blocking' | null => {
   const cmd = command(call)
-  if (!isExpensive(l, call, cmd, commandClass(cmd))) return null
+  if (!isExpensive(l, call, cmd, commandClass(cmd, call.extra))) return null
   if (call.agent === 'main' && !isBackground(call) && call.readyAtStart?.length && startsWith(call, 'Blocking')) return 'blocking'
   return 'expensive'
 }
@@ -320,7 +397,7 @@ const startedKind = (l: CallLedger, call: CallInfo): 'expensive' | 'blocking' | 
 // X3, X5, X1, X1b, X4, AS1, AS1b, X2 in that order (Bash only); null when none applies.
 const bashRules = (l: CallLedger, call: CallInfo, now: number): BeforeResult | null => {
   const cmd = command(call)
-  const cls = commandClass(cmd)
+  const cls = commandClass(cmd, call.extra)
   const t = call.task ?? null
   const deny = (kind: DenyKind, text: string): BeforeResult => ({ kind, audit: null, deny: text })
   if (cls === 'invalidate' && !startsWith(call, 'Invalidate')) {
@@ -464,7 +541,7 @@ export const afterCall = (ledger: CallLedger, call: CallInfo, result: CallResult
   const isWriteTool = call.tool === 'Edit' || call.tool === 'Write' || call.tool === 'NotebookEdit'
   let sourceWrite = false
   const cmd0 = call.tool === 'Bash' ? command(call) : ''
-  const cls0 = call.tool === 'Bash' ? commandClass(cmd0) : null
+  const cls0 = call.tool === 'Bash' ? commandClass(cmd0, call.extra) : null
   const wasLong = call.tool === 'Bash' && measuredLong(ledger, call, cmd0) // before this run replaces its record
   if (call.tool === 'Edit' || call.tool === 'Write' || call.tool === 'NotebookEdit') {
     if (!result.isError && !result.denied) {
@@ -483,9 +560,9 @@ export const afterCall = (ledger: CallLedger, call: CallInfo, result: CallResult
     const cmd = cmd0
     const dur = Math.max(0, now - (call.start ?? now))
     if (cmd && call.cwd && (cls0 === 'build' || cls0 === 'suite' || wasLong || dur >= RERUN_MIN_MS)) {
-      put(ledger, xKey(call, cmd), { end: now, dur, failed: result.isError, sourceWrites: ledger.sourceWrites, agent: call.agent } satisfies XRun)
+      put(ledger, xKey(call, cmd), { end: now, dur, failed: result.isError, sourceWrites: ledger.sourceWrites, agent: call.agent, ...(call.tree ? { tree: call.tree } : {}) } satisfies XRun)
     }
-    if (cmd) put(ledger, `r|${call.agent}|${cmd}`, { end: now, dur: Math.max(0, now - (call.start ?? now)), failed: result.isError, writes: ledger.writes } satisfies Run)
+    if (cmd) put(ledger, `r|${call.agent}|${cmd}`, { end: now, dur: Math.max(0, now - (call.start ?? now)), failed: result.isError, writes: ledger.writes, sourceWrites: ledger.sourceWrites } satisfies Run)
   }
 
   // polling history (P1)
@@ -580,4 +657,15 @@ export const checkReport = (
     res.repeated = true
   }
   return res
+}
+
+// ---------------------------------------------------------------- C2 verified run
+
+// ledger; agent; command: the exact command (trimmed on both sides). True when it last passed and no source write came since.
+export const verifiedRun = (ledger: CallLedger, agent: string, command: string): boolean => {
+  const cmd = command.trim()
+  if (!cmd) return false
+  // The record key collapses whitespace like command() does; match the same way.
+  const r = get<Run>(ledger, `r|${agent}|${cmd.replace(/\s+/g, ' ')}`)
+  return !!r && r.failed === false && r.sourceWrites === ledger.sourceWrites
 }
