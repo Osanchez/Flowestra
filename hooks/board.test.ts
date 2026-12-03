@@ -59,7 +59,7 @@ const SELF = { declared: 'pending', tier: null, kind: null, audit: null, verdict
 
 describe('parseBoardUpdate: the update as a whole', () => {
   test('refuses an empty update', () => {
-    expect(refused({})).toMatch(/^empty update: give at least one of task, taskId, repo, close, phase, wave, units, findings, mark$/)
+    expect(refused({})).toMatch(/^empty update: give at least one of task, taskId, repo, close, phase, wave, units, findings, mark, delivery$/)
   })
   test('refuses an update whose fields are all undefined', () => {
     expect(refused({ task: undefined })).toMatch(/^empty update/)
@@ -71,7 +71,7 @@ describe('parseBoardUpdate: the update as a whole', () => {
   })
   test('refuses an unknown extra field, naming it', () => {
     expect(refused({ phase: 'design', colour: 'red' })).toBe(
-      'unknown field "colour"; allowed fields are task, taskId, repo, close, phase, wave, units, findings, mark',
+      'unknown field "colour"; allowed fields are task, taskId, repo, close, phase, wave, units, findings, mark, delivery',
     )
   })
   test('refuses token counts, saying they are measured', () => {
@@ -169,7 +169,7 @@ describe('parseBoardUpdate: units', () => {
   })
   test('refuses an unknown field on a unit, naming unit and field', () => {
     expect(refused({ units: [unit('a', { owner: 'me' })] })).toBe(
-      'unit "a" (units[0]): unknown field "owner"; allowed fields are id, label, wave, dependsOn, declared, tier, kind, audit, verdict, spec, context, check, resource, budget, investigate, delegate',
+      'unit "a" (units[0]): unknown field "owner"; allowed fields are id, label, wave, dependsOn, declared, tier, kind, audit, verdict, spec, context, check, resource, budget, investigate, delegate, proves, onPath, remedies, justify',
     )
   })
   test('refuses token counts on a unit', () => {
@@ -620,7 +620,7 @@ describe('answers', () => {
   })
   test('answerBoardCall denies an empty call', () => {
     expect(answerBoardCall({ tool: BOARD_TOOL_FULL_NAME, tool_use_id: 'tu3' })).toEqual({
-      deny: 'empty update: give at least one of task, taskId, repo, close, phase, wave, units, findings, mark',
+      deny: 'empty update: give at least one of task, taskId, repo, close, phase, wave, units, findings, mark, delivery',
     })
   })
   test('boardCommandText', () => {
@@ -912,7 +912,7 @@ describe('0.18.0: findings and mark', () => {
     expect(refused({ findings: [good, 5] })).toBe(msg('5', 1))
   })
   test('refuses a bad class, note, blocks and state', () => {
-    expect(refused({ findings: [{ id: 'f', class: 'big' }] })).toBe(`${itemAt('f')}field "class" must be one of blocking, relevant, deferred, unverified, got "big"`)
+    expect(refused({ findings: [{ id: 'f', class: 'big' }] })).toBe(`${itemAt('f')}field "class" must be one of blocking, correction, relevant, deferred, unverified, got "big"`)
     const note = `${itemAt('f')}field "note" must be a non-empty string of at most 200 characters, got `
     expect(refused({ findings: [{ id: 'f', note: '  ' }] })).toBe(`${note}"  "`)
     expect(refused({ findings: [{ id: 'f', note: 4 }] })).toBe(`${note}4`)
@@ -930,7 +930,7 @@ describe('0.18.0: findings and mark', () => {
   })
   test('refuses a repeated finding id and an unknown finding field', () => {
     expect(refused({ findings: [good, { id: 'g' }, { id: 'f1' }] })).toBe(`${itemAt('f1', 2)}field "id" repeats findings[0]`)
-    expect(refused({ findings: [{ id: 'f', colour: 1 }] })).toBe(`${itemAt('f')}unknown field "colour"; allowed fields are id, class, note, blocks, state`)
+    expect(refused({ findings: [{ id: 'f', colour: 1 }] })).toBe(`${itemAt('f')}unknown field "colour"; allowed fields are id, class, note, blocks, state, cause, decision`)
   })
   test('refuses a bad mark', () => {
     const msg = (got: string) => `field "mark" must be an object of 1 to 50 entries {unit id: accepted, rejected, pending, done or failed}, got ${got}`
