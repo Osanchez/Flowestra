@@ -355,6 +355,25 @@ describe('0.19.0 delivery in the journal', () => {
       expect(back?.delivery).not.toHaveProperty('ends')
     }
   })
+  test('0.19.1 ran and verified round-trip; malformed values drop only themselves; 0.19.0 reads unchanged', () => {
+    const next = slot({ units: [unit({ ran: 'bun test hooks' } as Partial<Unit>)], delivery: { ...delivery(), verified: { u1: 3, 'check-2': 0 } } as Delivery })
+    expect(parseStateJson(stateJson(input(next)))).toEqual(next)
+    for (const bad of [5, '', '   ', 'x'.repeat(401), ['a'], null]) {
+      const back = tampered(s => { (s['units'] as Record<string, unknown>[])[0]!['ran'] = bad })
+      expect(back?.units).toHaveLength(1)
+      expect(back?.units[0]).not.toHaveProperty('ran')
+    }
+    expect(tampered(s => { (s['units'] as Record<string, unknown>[])[0]!['ran'] = 'x'.repeat(400) })?.units[0]).toHaveProperty('ran')
+    const tooMany = Object.fromEntries(Array.from({ length: 201 }, (_, i) => [`u${i}`, 1]))
+    for (const bad of [[1], 'x', { U1: 1 }, { u1: 'n' }, { u1: null }, { ['x'.repeat(33)]: 1 }, tooMany]) {
+      const back = tampered(s => { s['delivery'] = { ...delivery(), verified: bad } })
+      expect(back?.delivery?.mode).toBe('experimental')
+      expect(back?.delivery).not.toHaveProperty('verified')
+    }
+    expect(tampered(() => {})).toEqual(fresh())
+    expect(tampered(() => {})?.units[0]).not.toHaveProperty('ran')
+    expect(tampered(() => {})?.delivery).not.toHaveProperty('verified')
+  })
   test('a delivery with missing used keys reads them as 0', () => {
     const back = tampered(s => { s['delivery'] = { ...delivery(), used: { reviews: 2 } } })
     expect(back?.delivery?.used).toEqual({ investigations: 0, reviews: 2, remediation: 0, expensive: 0, blocking: 0, nested: 0 })

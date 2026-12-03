@@ -697,6 +697,9 @@ function readUnit(v: unknown): Unit | null {
     const j: Justify = justify['finding'] === undefined ? { reason: justify['reason'] } : { finding: justify['finding'], reason: justify['reason'] }
     unit.justify = j
   }
+  // 0.19.1: ran (what was executed), kept as written when 1-400 characters after trim.
+  const ran = v['ran']
+  if (isStr(ran) && ran.trim().length >= 1 && ran.trim().length <= 400) (unit as unknown as Record<string, unknown>)['ran'] = ran
   return unit
 }
 
@@ -741,6 +744,14 @@ function readDelivery(v: unknown): Delivery | null {
     const keys = Object.keys(ends)
     if (keys.length <= 200 && keys.every(k => UNIT_ID.test(k) && isNum(ends[k]))) {
       ;(out as Record<string, unknown>)['ends'] = Object.fromEntries(keys.map(k => [k, ends[k]]))
+    }
+  }
+  // verified (0.19.1): same rules as ends; malformed drops only this field.
+  const verified = v['verified']
+  if (isObj(verified)) {
+    const keys = Object.keys(verified)
+    if (keys.length <= 200 && keys.every(k => UNIT_ID.test(k) && isNum(verified[k]))) {
+      ;(out as Record<string, unknown>)['verified'] = Object.fromEntries(keys.map(k => [k, verified[k]]))
     }
   }
   return out
