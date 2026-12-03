@@ -293,23 +293,32 @@ A full check unit started from the lead while other units are ready runs in the 
 | `justify` (unit) | `{reason, finding}`: why a review past its budget, or a check whose proof is already held, is needed. Tier units only |
 | `cause` (finding) | introduced, pre-existing, environmental, infra, test-assumption or out-of-scope. A finding the change introduced is fixed, not isolated or deferred |
 | `decision` (finding) | isolate, defer or escalate. A decided finding is not remedied further; an escalated one waits for your answer |
+| `ran` (unit) | For your own no-tier check unit: the exact command you ran, 1 to 400 characters. It is verified against a passing run of that command since the last source change; without it the check counts as self-declared |
 | `delivery` | `{mode, run, limits, shortfall, renew}`: the mode, how to launch the result (flags included), what is left unvalidated, why it ends below its mode's state, and a spent budget to renew after you answered |
 
 Findings gain the class `correction`. A finding whose remediation budget is spent and whose fixing units are not running is marked unresolved, and reopens only after you answer.
 
+**Repository command patterns.** A repository can name its own expensive commands in `<folder>/.flowestra/expensive.json`:
+
+```json
+{ "build": ["^make all"], "suite": ["\\bpytest\\b"], "launch": [], "profile": [], "invalidate": [], "inventory": [] }
+```
+
+The keys are `build`, `suite`, `launch`, `profile`, `invalidate` and `inventory`; each holds a list of regex sources, compiled case-insensitive. The built-in classes come first; the repository's patterns are tried only when none matches, in the order invalidate, build, suite, launch, profile, inventory. Invalid JSON, unknown keys, non-strings, sources that do not compile and sources over 200 characters are ignored, and at most 50 patterns are kept in all. The file is read once per folder; a missing or unreadable file adds nothing.
+
 **Limitations of delivery tracking.**
 
-- **L1 Artifacts.** No view of build caches or outputs. Reuse is by command text + spawn folder + a source-write counter (Edit/Write/NotebookEdit success, and non-read-only Bash that is not itself a build/suite/launch/profile command). Writes by the user's editor, other processes, background jobs, git operations of other sessions are invisible; `Rerun:` overrides a wrong hold.
+- **L1 Artifacts.** No view of build caches or outputs. Reuse is by command text + spawn folder + a source-write counter (Edit/Write/NotebookEdit success, and non-read-only Bash that is not itself a build/suite/launch/profile command). Edits outside Claude Code are seen through a git fingerprint in git repositories; outside git, as before. `Rerun:` overrides a wrong hold.
 - **L2 Background shells.** Completion and exit status are not observable, so background Bash runs are never evidence and never reused.
-- **L3 Self-declared checks.** A no-tier check unit marked done by the orchestrator cannot be verified; the state record flags it `selfDeclared` and the journal shows it.
+- **L3 Self-declared checks.** A self-declared check with `ran` is verified against a passing run of that exact command since the last source change; without `ran`, or without such a run, the state record flags it `selfDeclared` and the journal shows it.
 - **L4 Free text.** `onPath`, `justify.reason`, `run`, `limits`, `shortfall` are checked for presence, length and (for limits) named finding ids, never for truth.
 - **L5 Risk.** Flowestra cannot classify a change as routine or high-risk.
 - **L6 No stop.** The mod can start, list and register agents but not stop one: a budget stop is a denial of further tool calls, not a kill.
 - **L7 User consent.** A user turn is a prompt submitted from the composer or the bridge, not a slash command, not a meta prompt. It proves the user was in the loop after the event, not that the user agreed.
-- **L8 Classification.** Command classes are patterns plus measured duration; an unknown build tool is expensive only after one run of 60 s or more.
+- **L8 Classification.** Command classes are patterns plus measured duration; an unknown build tool is expensive only after one run of 60 s or more, unless the repository lists it in `.flowestra/expensive.json`.
 - **L9 Shared hardware.** Only `resource` names on units are honoured; a GPU used by a Bash command is unseen.
 - **L10 Prompt-only items:** when to message the user, flag design, merge/release approvals, not reopening approved decisions, the "does this advance delivery" test before delegating.
-- **L11 Reload.** The guard ledger is module memory: after a mod reload the first rerun is allowed. Task counters live on the slot and survive reloads and new sessions.
+- **L11 Reload.** The guard ledger is kept in session state and survives a reload. Task counters live on the slot and survive reloads and new sessions.
 - **L12 Folders.** A worker's folder is its spawn cwd; a `cd` inside the command is part of the command text, a `cd` in an earlier call is not seen.
 - **L13 Compaction.** The state message depends on the compaction hook; a `precompute` compaction is passed through untouched (its result could be stale).
 - **L14 Proof of work.** Evidence is "an accepted unit that claims to prove X"; the orchestrator's verdict (policy section 7) is the check on that claim.
