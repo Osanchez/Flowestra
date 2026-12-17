@@ -1779,7 +1779,7 @@ function deliveryLines(after: Board): string[] {
       if (budgetTold.get(key) === at) continue
       budgetTold.set(key, at)
       out.push(
-        `budget ${name} spent in task ${slot.taskId} (${d.used[name]}/${limitOf(d.mode, budgetScaleNow, name, d.grants)}): decide to deliver, defer, isolate or escalate; it is renewed only by delivery renew after the user answers`,
+        `budget ${name} spent in task ${slot.taskId} (${d.used[name]}/${limitOf(d.mode, budgetScaleNow, name, d.grants)}): decide to deliver, defer, isolate or escalate; to go on, send delivery renew ${name}`,
       )
     }
   }

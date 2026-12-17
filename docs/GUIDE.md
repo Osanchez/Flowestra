@@ -266,7 +266,7 @@ A check counts only while it is fresh: a source write after it ran makes it stal
 | blocking operations | 2 | 4 | 6 | `onPath` units others wait on; `Blocking:` commands |
 | nested workers | 4 | 8 | 12 | nested workers under the task's units |
 
-A spent budget refuses the next such start with the choices: deliver, defer, isolate or escalate to you. It is renewed only with `delivery.renew` after you have answered; the orchestrator cannot raise its own limits. Checks that prove critical are exempt: critical correctness is never held back by a budget, and a budget never unlocks a state.
+A spent budget refuses the next such start with the choices: deliver, defer, isolate or escalate to you. To go on, the orchestrator sends `delivery.renew` for that budget; it cannot raise its limits otherwise. Checks that prove critical are exempt: critical correctness is never held back by a budget, and a budget never unlocks a state.
 
 **Closing.** In a delivery task, `close: true` while the state is below the mode's required state and the phase is not `done` is refused unless the task has `delivery.shortfall`, sent in the same update or earlier. No user turn is needed: closing is abandonment, and it is recorded in the journal and in the audit line `| delivery | <task> | closed at <state>: <reason>`. Setting `phase: done` below the required state needs a shortfall recorded before your last turn.
 
@@ -294,7 +294,7 @@ A full check unit started from the lead while other units are ready runs in the 
 | `cause` (finding) | introduced, pre-existing, environmental, infra, test-assumption or out-of-scope. A finding the change introduced is fixed, not isolated or deferred |
 | `decision` (finding) | isolate, defer or escalate. A decided finding is not remedied further; an escalated one waits for your answer |
 | `ran` (unit) | For your own no-tier check unit: the exact command you ran, 1 to 400 characters. It is verified against a passing run of that command since the last source change; without it the check counts as self-declared |
-| `delivery` | `{mode, run, limits, shortfall, renew}`: the mode, how to launch the result (flags included), what is left unvalidated, why it ends below its mode's state, and a spent budget to renew after you answered |
+| `delivery` | `{mode, run, limits, shortfall, renew}`: the mode, how to launch the result (flags included), what is left unvalidated, why it ends below its mode's state, and a spent budget to renew |
 
 Findings gain the class `correction`. A finding whose remediation budget is spent and whose fixing units are not running is marked unresolved, and reopens only after you answer.
 

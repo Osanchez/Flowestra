@@ -1807,7 +1807,7 @@ function nestedCheck(board: Board, req: SpawnRequest): string | null {
   const rootTask = deliveryOf(board, root.key.slice(0, root.key.indexOf(':')) || null)
   if (rootTask && rootTask.used.nested >= limitOf(rootTask.mode, req.budgetScale ?? 'default', 'nested', rootTask.grants)) {
     const t = root.key.slice(0, root.key.indexOf(':'))
-    return `Spawn refused: task "${t}" has started its ${rootTask.used.nested} nested worker(s) (${rootTask.mode} budget). Do the rest yourself, or escalate; after the user answers, the orchestrator sends delivery renew nested.`
+    return `Spawn refused: task "${t}" has started its ${rootTask.used.nested} nested worker(s) (${rootTask.mode} budget). Do the rest yourself, or escalate; to go on, send delivery renew nested.`
   }
   const hit = budgetHit(board, root.key, root.unit, req.now, false)
   if (hit !== null) return denyBudget(hit, root.unit)
@@ -2121,7 +2121,7 @@ function deliveryRules(board: Board, req: SpawnRequest, u: Unit): string | null 
     }
   }
   if (u.investigate && d.used.investigations >= lim('investigations')) {
-    return `Spawn refused: task "${t}" has used its ${d.used.investigations} investigation(s) (${d.mode} budget). Decide: deliver with the finding unresolved, defer it, isolate what it affects, or escalate to the user; after the user answers, send delivery renew investigations.`
+    return `Spawn refused: task "${t}" has used its ${d.used.investigations} investigation(s) (${d.mode} budget). Decide: deliver with the finding unresolved, defer it, isolate what it affects, or escalate to the user; to go on, send delivery renew investigations.`
   }
   if (u.remedies !== undefined) {
     const f = (board.findings ?? []).find(x => x.id === u.remedies)
@@ -2143,10 +2143,10 @@ function deliveryRules(board: Board, req: SpawnRequest, u: Unit): string | null 
     }
   }
   if ((u.check === 'integration' || u.check === 'full') && !exempt && d.used.expensive >= lim('expensive')) {
-    return `Spawn refused: task "${t}" has used its ${d.used.expensive} expensive run(s) (${d.mode} budget). Decide: deliver with what is validated, defer the check, isolate, or escalate; after the user answers, send delivery renew expensive.`
+    return `Spawn refused: task "${t}" has used its ${d.used.expensive} expensive run(s) (${d.mode} budget). Decide: deliver with what is validated, defer the check, isolate, or escalate; to go on, send delivery renew expensive.`
   }
   if (u.onPath && board.units.some(x => x.dependsOn.includes(u.id)) && !exempt && d.used.blocking >= lim('blocking')) {
-    return `Spawn refused: task "${t}" has used its ${d.used.blocking} blocking operation(s) (${d.mode} budget). Let the units that wait on "${u.id}" go ahead without it (drop it from their dependsOn), or escalate; after the user answers, send delivery renew blocking.`
+    return `Spawn refused: task "${t}" has used its ${d.used.blocking} blocking operation(s) (${d.mode} budget). Let the units that wait on "${u.id}" go ahead without it (drop it from their dependsOn), or escalate; to go on, send delivery renew blocking.`
   }
   return null
 }
@@ -2262,7 +2262,6 @@ function deliveryUpdateRefusal(
   const renew = update.delivery?.renew
   if (renew !== undefined && d) {
     if (d.exhausted[renew] === undefined) return `field "delivery": renew ${renew}: that budget is not spent`
-    if (!userSince(d.exhausted[renew]!)) return `field "delivery": renew ${renew}: the user has not answered since the budget was spent; tell the user and ask`
   }
   for (const p of update.findings ?? []) {
     const f = findingsBefore.find(x => x.id === p.id)

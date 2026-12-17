@@ -3200,7 +3200,7 @@ test('G-INV5 past the task budget', () => {
   const inv = { investigate: { finding: 'f1', question: 'q', value: 'v', stopWhen: 's' } }
   const b = dtd([sx('I', inv)], used({ investigations: 2 }), { findings: [fnd('f1')] })
   expect(spawnCheck(b, sreq('I'))).toBe(
-    'Spawn refused: task "t1" has used its 2 investigation(s) (experimental budget). Decide: deliver with the finding unresolved, defer it, isolate what it affects, or escalate to the user; after the user answers, send delivery renew investigations.',
+    'Spawn refused: task "t1" has used its 2 investigation(s) (experimental budget). Decide: deliver with the finding unresolved, defer it, isolate what it affects, or escalate to the user; to go on, send delivery renew investigations.',
   )
   expect(spawnCheck({ ...b, delivery: dl({ ...used({ investigations: 2 }), grants: { investigations: 1 } }) }, sreq('I'))).toBeNull()
   expect(spawnCheck({ ...b, delivery: dl(used({ investigations: 1 })) }, sreq('I'))).toBeNull()
@@ -3259,7 +3259,7 @@ test('G-REM2 refuses past the per-finding or per-task remediation budget', () =>
 test('G-EXP refuses past the expensive-run budget', () => {
   const b = dtd([sx('X', { check: 'integration' })], used({ expensive: 6 }))
   expect(spawnCheck(b, sreq('X'))).toBe(
-    'Spawn refused: task "t1" has used its 6 expensive run(s) (experimental budget). Decide: deliver with what is validated, defer the check, isolate, or escalate; after the user answers, send delivery renew expensive.',
+    'Spawn refused: task "t1" has used its 6 expensive run(s) (experimental budget). Decide: deliver with what is validated, defer the check, isolate, or escalate; to go on, send delivery renew expensive.',
   )
   expect(spawnCheck(dtd([sx('X', { check: 'targeted' })], used({ expensive: 6 })), sreq('X'))).toBeNull()
   expect(spawnCheck({ ...b, delivery: dl({ ...used({ expensive: 6 }), grants: { expensive: 1 } }) }, sreq('X'))).toBeNull()
@@ -3270,7 +3270,7 @@ test('G-BLK refuses past the blocking budget', () => {
   const units = [sx('P', { onPath: { why: 'w', alternative: 'a' } }), sx('D', { dependsOn: ['P'] })]
   const b = dtd(units, used({ blocking: 2 }))
   expect(spawnCheck(b, sreq('P'))).toBe(
-    'Spawn refused: task "t1" has used its 2 blocking operation(s) (experimental budget). Let the units that wait on "P" go ahead without it (drop it from their dependsOn), or escalate; after the user answers, send delivery renew blocking.',
+    'Spawn refused: task "t1" has used its 2 blocking operation(s) (experimental budget). Let the units that wait on "P" go ahead without it (drop it from their dependsOn), or escalate; to go on, send delivery renew blocking.',
   )
   // nobody depends on it: not a blocking operation
   expect(spawnCheck(dtd([units[0]!], used({ blocking: 2 })), sreq('P'))).toBeNull()
@@ -3287,7 +3287,7 @@ test('the delivery rules run after G-CHK and keep their order (G-DM1 before G-EX
 test('N9 refuses a nested worker past the task nested budget', () => {
   const b = { ...nestedBoard(), delivery: dl(used({ nested: 4 })) }
   expect(spawnCheck(b, req({ nested: true, parentAgentId: 'par' }))).toBe(
-    'Spawn refused: task "t1" has started its 4 nested worker(s) (experimental budget). Do the rest yourself, or escalate; after the user answers, the orchestrator sends delivery renew nested.',
+    'Spawn refused: task "t1" has started its 4 nested worker(s) (experimental budget). Do the rest yourself, or escalate; to go on, send delivery renew nested.',
   )
   expect(spawnCheck({ ...b, delivery: dl(used({ nested: 3 })) }, req({ nested: true, parentAgentId: 'par' }))).toBeNull()
   expect(spawnCheck({ ...b, delivery: undefined }, req({ nested: true, parentAgentId: 'par' }))).toBeNull()
@@ -3371,13 +3371,10 @@ test('U12 renew needs a spent budget', () => {
   expect(updateRefusal(b, { delivery: { renew: 'expensive' } })).toBe('field "delivery": renew expensive: that budget is not spent')
 })
 
-test('U12b renew needs a user turn', () => {
+test('U12b renew right after the budget is spent needs no user turn', () => {
   const b = dtd([sw('W')], { exhausted: { expensive: T0 + 10 } })
-  const text = 'field "delivery": renew expensive: the user has not answered since the budget was spent; tell the user and ask'
-  expect(updateRefusal(b, { delivery: { renew: 'expensive' } })).toBe(text)
-  expect(updateRefusal(userAt(b, T0 + 10), { delivery: { renew: 'expensive' } })).toBe(text)
-  expect(updateRefusal(userAt(b, T0 + 11), { delivery: { renew: 'expensive' } })).toBeNull()
-  const renewed = applyBoardUpdate(userAt(b, T0 + 11), { delivery: { renew: 'expensive' } }, T0 + 12)
+  expect(updateRefusal(b, { delivery: { renew: 'expensive' } })).toBeNull()
+  const renewed = applyBoardUpdate(b, { delivery: { renew: 'expensive' } }, T0 + 12)
   expect(renewed.delivery?.grants).toEqual({ expensive: 1 })
   expect(renewed.delivery?.exhausted).toEqual({})
 })

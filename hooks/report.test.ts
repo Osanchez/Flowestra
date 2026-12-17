@@ -49,7 +49,7 @@ describe('injectedParts', () => {
     const CEILING = 26_316 // BASELINE_0_17_3 + 4,200: trim the tool description or the delivery texts, never this number
     expect(BASELINE_0_17_3 + 4_200).toBe(CEILING)
     // experimental has the longest delivery text
-    expect(total(injectedParts('full', '', 'concise', 'experimental'))).toBe(26_315)
+    expect(total(injectedParts('full', '', 'concise', 'experimental'))).toBe(26_290)
     for (const mode of ['experimental', 'standard', 'production'] as const) {
       expect(total(injectedParts('full', '', 'concise', mode))).toBeLessThanOrEqual(CEILING)
     }

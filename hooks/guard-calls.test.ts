@@ -555,7 +555,7 @@ describe('delivery rules (X1-X5, AS1)', () => {
     const d = beforeCall(l, bash('make', { agent: 'a1', task: t }), at)
     expect(d?.kind).toBe('expensive')
     expect(d?.deny).toBe(
-      'Flowestra: task "T1" has used its 2 expensive run(s) (standard budget). Decide: deliver with what is validated, defer, isolate or escalate; after the user answers, the orchestrator sends delivery renew expensive.',
+      'Flowestra: task "T1" has used its 2 expensive run(s) (standard budget). Decide: deliver with what is validated, defer, isolate or escalate; to go on, send delivery renew expensive.',
     )
     expect(beforeCall(l, bash('make', { agent: 'a1', task: task() }), at)).toBeNull()
     expect(beforeCall(l, bash('make', { agent: 'a1' }), at)).toBeNull()

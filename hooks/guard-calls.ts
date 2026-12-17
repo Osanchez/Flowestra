@@ -415,7 +415,7 @@ const bashRules = (l: CallLedger, call: CallInfo, now: number): BeforeResult | n
   }
   const expensive = isExpensive(l, call, cmd, cls)
   if (t && expensive && t.expensive.used >= t.expensive.limit && !heldRun(l, call, cmd, cls, now)) {
-    return deny('expensive', `Flowestra: task "${t.id}" has used its ${t.expensive.limit} expensive run(s) (${t.mode} budget). Decide: deliver with what is validated, defer, isolate or escalate; after the user answers, the orchestrator sends delivery renew expensive.`)
+    return deny('expensive', `Flowestra: task "${t.id}" has used its ${t.expensive.limit} expensive run(s) (${t.mode} budget). Decide: deliver with what is validated, defer, isolate or escalate; to go on, send delivery renew expensive.`)
   }
   if (call.agent === 'main' && !isBackground(call) && call.readyAtStart?.length && expensive) {
     if (!startsWith(call, 'Blocking')) {

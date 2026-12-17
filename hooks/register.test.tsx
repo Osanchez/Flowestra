@@ -3103,7 +3103,7 @@ test('0.19.0: the guard counts a source write and an expensive run against the t
   expect(boardOf(w).delivery?.exhausted.expensive).toBeDefined()
   expect(auditWrites(w).map(x => x.text).join('')).toMatch(/ \| delivery \| task-1 \| budget expensive spent \| 3\/3\n/)
   const told: any = await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, wave: 2 } as any)
-  expect(told.result).toContain('budget expensive spent in task task-1 (3/3): decide to deliver, defer, isolate or escalate; it is renewed only by delivery renew after the user answers')
+  expect(told.result).toContain('budget expensive spent in task task-1 (3/3): decide to deliver, defer, isolate or escalate; to go on, send delivery renew expensive')
   const quiet: any = await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, wave: 3 } as any)
   expect(quiet.result).not.toContain('budget expensive spent')
   // the next expensive run is held, and counted in the noticed line
