@@ -1,6 +1,6 @@
 {
   "name": "flowestra",
-  "version": "0.19.2",
+  "version": "0.20.0",
   "description": "Orchestrate Claude Code work across model tiers: a live Agent Board of your Opus, Sonnet and Haiku workers, a routing policy with a gate that enforces it, tasks across repositories, and a work journal on disk of every delegation.",
   "types": "./types/index.d.ts",
   "author": {
@@ -35,6 +35,27 @@
       "title": "Haiku workers",
       "description": "On: Haiku-tier work (read-only lookups) runs on Haiku. Off: it runs on Sonnet, or on Opus if Sonnet is off too, with the same read-only tools. The main session's model is never changed.",
       "default": true
+    },
+    "opusEffort": {
+      "type": "string",
+      "title": "Opus effort",
+      "description": "The effort level of the workers that run on Opus. It follows the model: a tier running on another model (its own switched off) uses that model's effort. default leaves the effort to Claude Code. The main session's effort is never changed.",
+      "default": "default",
+      "options": ["default", "low", "medium", "high", "xhigh", "max"]
+    },
+    "sonnetEffort": {
+      "type": "string",
+      "title": "Sonnet effort",
+      "description": "The effort level of the workers that run on Sonnet. It follows the model: a tier running on another model (its own switched off) uses that model's effort. default leaves the effort to Claude Code. The main session's effort is never changed.",
+      "default": "default",
+      "options": ["default", "low", "medium", "high", "xhigh", "max"]
+    },
+    "haikuEffort": {
+      "type": "string",
+      "title": "Haiku effort",
+      "description": "The effort level of the workers that run on Haiku. It follows the model: a tier running on another model (its own switched off) uses that model's effort. default leaves the effort to Claude Code. The main session's effort is never changed.",
+      "default": "default",
+      "options": ["default", "low", "medium", "high", "xhigh", "max"]
     },
     "gateOnError": {
       "type": "string",

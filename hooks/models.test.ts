@@ -4,6 +4,8 @@ import type { WorkerModels } from '../types'
 import {
   ALL_ON,
   CASCADE,
+  EFFORT_SETTINGS,
+  effortsFromOptions,
   MODEL_SETTINGS,
   isSubstituted,
   modelSwitches,
@@ -161,5 +163,24 @@ describe('the note', () => {
     for (const options of all) {
       expect(modelsNote(modelsFromOptions(options))).not.toMatch(/cost|price|cheap|expens|\$/i)
     }
+  })
+})
+
+describe('effort settings (0.20.0)', () => {
+  test('settings names', () => {
+    expect(EFFORT_SETTINGS).toEqual({ opus: 'opusEffort', sonnet: 'sonnetEffort', haiku: 'haikuEffort' })
+  })
+  test('every level is kept, per model', () => {
+    for (const l of ['low', 'medium', 'high', 'xhigh', 'max'] as const) {
+      expect(effortsFromOptions({ opusEffort: l, sonnetEffort: l, haikuEffort: l })).toEqual({ opus: l, sonnet: l, haiku: l })
+    }
+    expect(effortsFromOptions({ opusEffort: 'max', haikuEffort: 'low' })).toEqual({ opus: 'max', haiku: 'low' })
+  })
+  test('default, unknown and missing values are left out', () => {
+    expect(effortsFromOptions({ opusEffort: 'default', sonnetEffort: 'default', haikuEffort: 'default' })).toEqual({})
+    expect(effortsFromOptions({ opusEffort: 'ultra', sonnetEffort: 3, haikuEffort: 'HIGH' })).toEqual({})
+    expect(effortsFromOptions({})).toEqual({})
+    expect(effortsFromOptions(undefined as never)).toEqual({})
+    expect(effortsFromOptions(null as never)).toEqual({})
   })
 })

@@ -59,7 +59,7 @@ export type BoardUpdate = {
 }
 
 export type ParseResult =
-  | { ok: true; update: BoardUpdate }
+  | { ok: true; update: BoardUpdate; adjusted: string[] }
   | { ok: false; reason: string }
 
 export type BoardToggleResult = 'opened' | 'closed' | 'waiting'
@@ -135,6 +135,11 @@ function unknownFieldReason(where: string, key: string, allowed: readonly string
 
 function isWave(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1
+}
+
+/** `text` cut to at most `max` characters, ending in "…" when cut (0.20.0, B1). */
+export function shortenText(text: string, max: number): string {
+  return text.length <= max ? text : `${text.slice(0, max - 1).trimEnd()}…`
 }
 
 function wordCount(text: string): number {
@@ -305,7 +310,7 @@ function parseUnitExtras(raw: Record<string, unknown>, where: string, tier: Tier
 
 type UnitParse = { ok: true; unit: Unit } | { ok: false; reason: string }
 
-function parseUnit(raw: unknown, index: number): UnitParse {
+function parseUnit(raw: unknown, index: number, adjusted: string[] = []): UnitParse {
   const at = `units[${index}]`
   if (!isPlainObject(raw)) {
     return { ok: false, reason: `${at}: must be an object, got ${describeValue(raw)}` }
@@ -326,11 +331,11 @@ function parseUnit(raw: unknown, index: number): UnitParse {
   if (typeof rawLabel !== 'string' || rawLabel.trim().length === 0) {
     return { ok: false, reason: `${where}field "label" must be a non-empty string of 1 to ${LABEL_MAX_WORDS} words, got ${describeValue(rawLabel)}` }
   }
-  const label = rawLabel.trim().split(/\s+/).join(' ')
-  const words = wordCount(label)
-  if (words > LABEL_MAX_WORDS) {
-    return { ok: false, reason: `${where}field "label" has ${words} words ("${label}"); at most ${LABEL_MAX_WORDS} are allowed` }
-  }
+  const sentLabel = rawLabel.trim().split(/\s+/).join(' ')
+  const words = wordCount(sentLabel)
+  // 0.20.0 (B1): a longer label is cut to its first words, not refused; spawns match on the same cut (labelKey)
+  const label = words > LABEL_MAX_WORDS ? sentLabel.split(' ').slice(0, LABEL_MAX_WORDS).join(' ') : sentLabel
+  if (label !== sentLabel) adjusted.push(`adjusted: unit "${id}" label shortened to ${LABEL_MAX_WORDS} words: "${label}"`)
 
   if (!isWave(raw.wave)) {
     return { ok: false, reason: `${where}field "wave" must be an integer of at least 1, got ${describeValue(raw.wave)}` }
@@ -409,9 +414,6 @@ function parseUnit(raw: unknown, index: number): UnitParse {
     return { ok: false, reason: `${where}a ${tier} unit needs field "audit", the policy §9 line "${AUDIT_FORMAT}"; if any field can't be filled in, route to Opus` }
   }
   const trimmedAudit = rawAudit.trim()
-  if (trimmedAudit.length > AUDIT_MAX_CHARS) {
-    return { ok: false, reason: `${where}field "audit" is ${trimmedAudit.length} characters after trimming; at most ${AUDIT_MAX_CHARS} are allowed` }
-  }
   const parts = auditParts(trimmedAudit)
   if (parts === null) {
     return { ok: false, reason: `${where}field "audit" must have exactly four non-empty parts separated by "|": ${AUDIT_FORMAT}; if any field can't be filled in, route to Opus` }
@@ -420,7 +422,21 @@ function parseUnit(raw: unknown, index: number): UnitParse {
   if (auditTierPart.toLowerCase() !== tier) {
     return { ok: false, reason: `${where}field "audit" names tier "${auditTierPart}" but the unit's tier is "${tier}"` }
   }
-  const audit = [task, auditTierPart.toLowerCase(), route, check].join(' | ')
+  const auditFour = [task, auditTierPart.toLowerCase(), route, check]
+  let audit = auditFour.join(' | ')
+  if (trimmedAudit.length > AUDIT_MAX_CHARS && audit.length > AUDIT_MAX_CHARS) {
+    // 0.20.0 (B1): the longest of the task, route and check parts is shortened; the line keeps its four parts
+    const over = audit.length - AUDIT_MAX_CHARS
+    const longest = [0, 2, 3].reduce((a, b) => (auditFour[b]!.length > auditFour[a]!.length ? b : a))
+    const part = auditFour[longest]!
+    const keep = part.length - over
+    if (keep < 2) {
+      return { ok: false, reason: `${where}field "audit" is ${trimmedAudit.length} characters after trimming; at most ${AUDIT_MAX_CHARS} are allowed` }
+    }
+    auditFour[longest] = shortenText(part, keep)
+    audit = auditFour.join(' | ')
+    adjusted.push(`adjusted: unit "${id}" audit shortened to ${audit.length} characters (its ${['task', '', 'route', 'check'][longest]} part)`)
+  }
 
   let verdict: Verdict | null = null
   if (given(raw.verdict)) {
@@ -493,14 +509,14 @@ function findCycle(units: readonly Unit[]): string[] | null {
   return null
 }
 
-function parseUnits(raw: unknown): { ok: true; units: Unit[] } | { ok: false; reason: string } {
+function parseUnits(raw: unknown, adjusted: string[] = []): { ok: true; units: Unit[] } | { ok: false; reason: string } {
   if (!Array.isArray(raw)) {
     return { ok: false, reason: `field "units" must be an array (the full list of work units), got ${describeValue(raw)}` }
   }
   const units: Unit[] = []
   const firstIndex = new Map<string, number>()
   for (let i = 0; i < raw.length; i++) {
-    const parsed = parseUnit(raw[i], i)
+    const parsed = parseUnit(raw[i], i, adjusted)
     if (!parsed.ok) return parsed
     const earlier = firstIndex.get(parsed.unit.id)
     if (earlier !== undefined) {
@@ -532,7 +548,7 @@ function parseUnits(raw: unknown): { ok: true; units: Unit[] } | { ok: false; re
   return { ok: true, units }
 }
 
-function parseFindings(raw: unknown): { ok: true; findings: FindingPatch[] } | { ok: false; reason: string } {
+function parseFindings(raw: unknown, adjusted: string[] = []): { ok: true; findings: FindingPatch[] } | { ok: false; reason: string } {
   if (!Array.isArray(raw) || raw.length > FINDINGS_MAX) {
     return { ok: false, reason: `field "findings" must be an array of at most ${FINDINGS_MAX} findings, got ${describeValue(raw)}` }
   }
@@ -563,10 +579,11 @@ function parseFindings(raw: unknown): { ok: true; findings: FindingPatch[] } | {
     }
     if (given(raw1.note)) {
       const v = raw1.note
-      if (typeof v !== 'string' || v.trim().length < 1 || v.trim().length > TEXT_MAX_CHARS) {
+      if (typeof v !== 'string' || v.trim().length < 1) {
         return { ok: false, reason: `${where}field "note" must be a non-empty string of at most ${TEXT_MAX_CHARS} characters, got ${describeValue(v)}` }
       }
-      patch.note = v.trim()
+      patch.note = shortenText(v.trim(), TEXT_MAX_CHARS)
+      if (patch.note !== v.trim()) adjusted.push(`adjusted: finding "${id}" note shortened to ${TEXT_MAX_CHARS} characters`)
     }
     if (given(raw1.blocks)) {
       const v = raw1.blocks
@@ -654,6 +671,7 @@ export function parseBoardUpdate(input: unknown): ParseResult {
   }
 
   const update: BoardUpdate = {}
+  const adjusted: string[] = [] // 0.20.0 (B1, B3): what was shortened instead of refused, one answer line each
 
   if (input.taskId !== undefined) {
     const id = typeof input.taskId === 'string' ? input.taskId.trim() : null
@@ -686,10 +704,8 @@ export function parseBoardUpdate(input: unknown): ParseResult {
     if (task.length === 0) {
       return { ok: false, reason: 'field "task" is empty; give a one-line summary of the task' }
     }
-    if (task.length > TASK_MAX_CHARS) {
-      return { ok: false, reason: `field "task" is ${task.length} characters after trimming; at most ${TASK_MAX_CHARS} are allowed` }
-    }
-    update.task = task
+    update.task = shortenText(task, TASK_MAX_CHARS)
+    if (update.task !== task) adjusted.push(`adjusted: field "task" shortened to ${TASK_MAX_CHARS} characters`)
   }
 
   if (input.phase !== undefined) {
@@ -708,13 +724,13 @@ export function parseBoardUpdate(input: unknown): ParseResult {
   }
 
   if (input.units !== undefined) {
-    const parsed = parseUnits(input.units)
+    const parsed = parseUnits(input.units, adjusted)
     if (!parsed.ok) return parsed
     update.units = parsed.units
   }
 
   if (input.findings !== undefined) {
-    const parsed = parseFindings(input.findings)
+    const parsed = parseFindings(input.findings, adjusted)
     if (!parsed.ok) return parsed
     update.findings = parsed.findings
   }
@@ -726,38 +742,42 @@ export function parseBoardUpdate(input: unknown): ParseResult {
   }
 
   if (input.delivery !== undefined) {
-    const parsed = parseDelivery(input.delivery)
+    const parsed = parseDelivery(input.delivery, adjusted)
     if (!parsed.ok) return parsed
     update.delivery = parsed.delivery
   }
 
-  return { ok: true, update }
+  return { ok: true, update, adjusted }
 }
 
-function parseDelivery(raw: unknown): { ok: true; delivery: NonNullable<BoardUpdate['delivery']> } | { ok: false; reason: string } {
+function parseDelivery(raw: unknown, adjusted: string[] = []): { ok: true; delivery: NonNullable<BoardUpdate['delivery']> } | { ok: false; reason: string } {
   const bad = { ok: false as const, reason: `field "delivery" must be an object with any of mode (experimental, standard or production), run and limits (at most ${DELIVERY_TEXT_MAX} characters each), shortfall (at most ${SHORTFALL_MAX}) and renew (${BUDGET_NAMES.slice(0, 5).join(', ')} or ${BUDGET_NAMES[5]}), got ${describeValue(raw)}` }
   if (!isPlainObject(raw)) return bad
   const keys = Object.keys(raw)
   if (keys.length === 0 || keys.some(key => !['mode', 'run', 'limits', 'shortfall', 'renew'].includes(key))) return bad
   const out: NonNullable<BoardUpdate['delivery']> = {}
-  const text = (x: unknown, max: number): string | null =>
-    typeof x === 'string' && x.trim().length >= 1 && x.trim().length <= max ? x.trim() : null
+  const text = (x: unknown, max: number, field: string): string | null => {
+    if (typeof x !== 'string' || x.trim().length < 1) return null
+    const t = shortenText(x.trim(), max)
+    if (t !== x.trim()) adjusted.push(`adjusted: delivery ${field} shortened to ${max} characters`)
+    return t
+  }
   if (raw.mode !== undefined) {
     if (typeof raw.mode !== 'string' || !(DELIVERY_MODES as readonly string[]).includes(raw.mode)) return bad
     out.mode = raw.mode as DeliveryMode
   }
   if (raw.run !== undefined) {
-    const t = text(raw.run, DELIVERY_TEXT_MAX)
+    const t = text(raw.run, DELIVERY_TEXT_MAX, 'run')
     if (t === null) return bad
     out.run = t
   }
   if (raw.limits !== undefined) {
-    const t = text(raw.limits, DELIVERY_TEXT_MAX)
+    const t = text(raw.limits, DELIVERY_TEXT_MAX, 'limits')
     if (t === null) return bad
     out.limits = t
   }
   if (raw.shortfall !== undefined) {
-    const t = text(raw.shortfall, SHORTFALL_MAX)
+    const t = text(raw.shortfall, SHORTFALL_MAX, 'shortfall')
     if (t === null) return bad
     out.shortfall = t
   }
@@ -789,7 +809,7 @@ export function summarizeUpdate(update: BoardUpdate): string {
   }
   if (update.mark !== undefined) parts.push(`${Object.keys(update.mark).length} marked`)
   if (update.delivery !== undefined) parts.push('delivery')
-  return `board updated: ${parts.join(', ')}`
+  return parts.length === 0 ? 'board unchanged' : `board updated: ${parts.join(', ')}`
 }
 
 /** The tool's arguments alone: `tool.call`'s reserved keys taken off. */
@@ -821,7 +841,7 @@ export const BOARD_TOOL_DESCRIPTION = [
   '- delivery: the task\'s mode (experimental, standard or production), run (how to launch it, flags included), limits (what is left unvalidated), shortfall (why it ends below its mode\'s state) and renew (a spent budget). Its state is derived from accepted checks: never sent.',
   'A unit a worker carries out with no tier, no kind or no complete audit line is refused; a unit you carry out yourself has no tier and takes declared instead. A unit using another\'s results names it in dependsOn.',
   'Running, blocked, done and token counts are measured by the board: never send them or any other field.',
-  'Invalid input is refused with the reason and the board keeps its previous value.',
+  'Over-long text is shortened and said so; other invalid input is refused with the reason and the board keeps its previous value.',
 ].join('\n')
 
 export const BOARD_TOOL_SCHEMA: Record<string, unknown> = {
@@ -832,7 +852,6 @@ export const BOARD_TOOL_SCHEMA: Record<string, unknown> = {
     task: {
       type: 'string',
       minLength: 1,
-      maxLength: TASK_MAX_CHARS,
     },
     taskId: {
       type: 'string',
@@ -866,10 +885,7 @@ export const BOARD_TOOL_SCHEMA: Record<string, unknown> = {
             type: 'string',
             minLength: 1,
           },
-          label: {
-            type: 'string',
-            pattern: '^\\s*\\S+(\\s+\\S+){0,3}\\s*$',
-          },
+          label: { type: 'string', minLength: 1 },
           wave: { type: 'integer', minimum: 1 },
           dependsOn: {
             type: 'array',
@@ -887,10 +903,7 @@ export const BOARD_TOOL_SCHEMA: Record<string, unknown> = {
             type: ['string', 'null'],
             enum: [...ALL_KINDS, null],
           },
-          audit: {
-            type: ['string', 'null'],
-            maxLength: AUDIT_MAX_CHARS,
-          },
+          audit: { type: ['string', 'null'] },
           verdict: {
             type: ['string', 'null'],
             enum: [...VERDICTS, null],
@@ -975,7 +988,7 @@ export const BOARD_TOOL_SCHEMA: Record<string, unknown> = {
         properties: {
           id: { type: 'string', pattern: '^\\s*[a-z0-9][a-z0-9-]{0,31}\\s*$' },
           class: { type: 'string', enum: [...FINDING_CLASSES] },
-          note: { type: 'string', minLength: 1, maxLength: TEXT_MAX_CHARS },
+          note: { type: 'string', minLength: 1 },
           blocks: { type: 'array', items: { type: 'string', minLength: 1 } },
           state: { type: 'string', enum: [...FINDING_STATES] },
           cause: { type: 'string', enum: [...CAUSES] },
@@ -995,9 +1008,9 @@ export const BOARD_TOOL_SCHEMA: Record<string, unknown> = {
       minProperties: 1,
       properties: {
         mode: { type: 'string', enum: [...DELIVERY_MODES] },
-        run: { type: 'string', minLength: 1, maxLength: DELIVERY_TEXT_MAX },
-        limits: { type: 'string', minLength: 1, maxLength: DELIVERY_TEXT_MAX },
-        shortfall: { type: 'string', minLength: 1, maxLength: SHORTFALL_MAX },
+        run: { type: 'string', minLength: 1 },
+        limits: { type: 'string', minLength: 1 },
+        shortfall: { type: 'string', minLength: 1 },
         renew: { type: 'string', enum: [...BUDGET_NAMES] },
       },
     },
@@ -1029,11 +1042,11 @@ export async function registerBoardTool($: EngineInterface): Promise<void> {
  * carries the reason for an invalid input (the board must not change);
  * otherwise `update` is to be applied and `line` returned as the result.
  */
-export function answerBoardCall(input: unknown): { deny: string } | { update: BoardUpdate; line: string } {
+export function answerBoardCall(input: unknown): { deny: string } | { update: BoardUpdate; line: string; adjusted: string[] } {
   const args = isPlainObject(input) ? toolArguments(input) : input
   const parsed = parseBoardUpdate(args)
   if (!parsed.ok) return { deny: parsed.reason }
-  return { update: parsed.update, line: summarizeUpdate(parsed.update) }
+  return { update: parsed.update, line: summarizeUpdate(parsed.update), adjusted: parsed.adjusted }
 }
 
 // ---------------------------------------------------------------------------

@@ -196,6 +196,7 @@ import { failureText } from './prune'
 export { entryFromText } from './journal'
 import {
   answerBoardCall,
+  summarizeUpdate,
   BOARD_USAGE_TEXT,
   TOKENS_FAILED_TEXT,
   TOKENS_SHOWN_TEXT,
@@ -209,7 +210,8 @@ import {
 } from './board'
 import { injectedParts } from './report'
 import type { Injected } from './report'
-import { modelsFromOptions, modelsNote } from './models'
+import { effortsFromOptions, modelsFromOptions, modelsNote } from './models'
+import type { WorkerEfforts } from './models'
 import { workflowMode } from './workflow'
 import type { BoardToggleResult, BoardUpdate } from './board'
 import {
@@ -258,6 +260,7 @@ import {
   unitState,
   ungatedOf,
   updateRefusal,
+  skipUnappliable,
 } from './state'
 import type { CompleteInfo, ListEntry, SpawnRequest } from './state'
 import {
@@ -338,6 +341,7 @@ let gateNoticed = false
 
 // The communication and nestedDepth settings (0.18.0), set once per module load by `register` like policyNow.
 let commNow: CommMode = 'concise'
+let effortsNow: WorkerEfforts = {} // 0.20.0: the worker effort settings (B5)
 let nestedDepthNow: 1 | 2 | 3 = 1
 // The deliveryMode and deliveryBudgets settings (0.19.0), set once per module load by `register`.
 let deliveryModeNow: DeliveryMode = 'experimental'
@@ -733,7 +737,7 @@ async function openPane($: EngineInterface): Promise<boolean> {
 
 /** Registers the worker types of the available tiers and, with the communication setting, the lead types. Never throws. */
 async function registerWorkerTypes($: EngineInterface, models: WorkerModels, comm: CommMode): Promise<void> {
-  for (const spec of workerSpecs(models, comm)) {
+  for (const spec of workerSpecs(models, comm, effortsNow)) {
     try {
       await $.agent.register(spec)
     } catch (error) {
@@ -1854,7 +1858,7 @@ function answerLines(change: BoardUpdate, before: Board, after: Board, settled: 
  * a `task` line, else refused. A newly opened task with no `repo` gets that
  * default. The journal is then written through its queue.
  */
-async function boardToolUpdate($: EngineInterface, change: BoardUpdate, line: string, chars = 0): Promise<{ deny: string } | { text: string }> {
+async function boardToolUpdate($: EngineInterface, change: BoardUpdate, line: string, chars = 0, adjusted: readonly string[] = []): Promise<{ deny: string } | { text: string }> {
   const at = await now($)
   const before = await read($, boardAtom)
   const id = change.taskId
@@ -1901,6 +1905,7 @@ async function boardToolUpdate($: EngineInterface, change: BoardUpdate, line: st
   const entered = after.taskId !== null && after.taskId !== before.taskId
   const lines = [summaryLine(line, change, before, after)]
   lines.push(...answerLines(change, before, after, settled))
+  lines.push(...adjusted)
   lines.push(...ranLines)
   for (const [k, w] of ranToldNow) ranTold.set(k, w)
   if (entered) lines.push(...(await stateBlock($, after, at)))
@@ -2293,7 +2298,7 @@ function wantsTree(call: CallInfo): boolean {
   if (call.tool !== 'Bash' || input?.run_in_background === true || !call.cwd || typeof input?.command !== 'string') return false
   const cmd = input.command.trim().replace(/\s+/g, ' ')
   if (cmd === '') return false
-  const cls = commandClass(cmd, call.extra)
+  const cls = commandClass(input.command, call.extra) // 0.20.0: the raw command (heredoc bodies are skipped)
   if (cls === 'build' || cls === 'suite') return true
   if (ledger.entries.has(`x|${call.cwd}|${cmd}`)) return true
   const r = ledger.entries.get(`r|${call.agent}|${cmd}`) as { dur?: unknown } | undefined
@@ -2489,6 +2494,7 @@ export const register: Register = (on, options) => {
   const policy = journalPolicy(options)
   policyNow = policy
   commNow = communicationMode(options)
+  effortsNow = effortsFromOptions(options)
   nestedDepthNow = nestedDepthOf(options)
   deliveryModeNow = deliveryModeOf(options)
   budgetScaleNow = budgetScaleOf(options)
@@ -2546,8 +2552,11 @@ export const register: Register = (on, options) => {
   // The AgentBoard tool: the one hook that answers for itself.
   on('tool.call', { tool: 'mcp__flowestra__AgentBoard' }, async ($, e) => {
     if (e.agentId !== undefined) return { deny: 'only the orchestrator updates the board' }
-    const answer = answerBoardCall(e)
-    if ('deny' in answer) return { deny: answer.deny }
+    const parsed = answerBoardCall(e)
+    if ('deny' in parsed) return { deny: parsed.deny }
+    // 0.20.0 (B2): an unknown mark or an unspent renew is skipped, not refused; an error here skips nothing
+    const skipped = (await failOpen(async () => skipUnappliable(await read($, boardAtom), parsed.update))) ?? { update: parsed.update, adjusted: [] }
+    const answer = { update: skipped.update, line: skipped.adjusted.length > 0 ? summarizeUpdate(skipped.update) : parsed.line, adjusted: [...parsed.adjusted, ...skipped.adjusted] }
     const barred = await barredRefusal($, answer.update.units)
     if (barred !== null) return { deny: barred }
     // the update-time rules (U1-U8); an error in the check refuses nothing
@@ -2559,7 +2568,7 @@ export const register: Register = (on, options) => {
     } catch {
       chars = 0
     }
-    const done = await boardToolUpdate($, answer.update, answer.line, chars)
+    const done = await boardToolUpdate($, answer.update, answer.line, chars, answer.adjusted)
     return 'deny' in done ? { deny: done.deny } : { result: done.text }
   }).catch(() => ({ deny: 'AgentBoard could not update the board; it keeps its previous value' }))
 

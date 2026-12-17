@@ -4,6 +4,7 @@ import { ALL_ON } from './models'
 import { BLOCKED_RULE, HAIKU_SCHEMA, OPUS_SCHEMA_NOTE, SONNET_SCHEMA } from './policy'
 import {
   LEAD_NAMES,
+  READ_FIRST,
   OPUS_DISALLOWED,
   PLUGIN_NAME,
   WORKER_DESCRIPTIONS,
@@ -72,14 +73,16 @@ describe('workerPrompt', () => {
   })
   test('sonnet: intro, the BLOCKED rule, the Sonnet schema', () => {
     const parts = workerPrompt('sonnet').split('\n\n')
-    expect(parts).toHaveLength(3)
+    expect(parts).toHaveLength(4)
+    expect(parts[3]).toBe(READ_FIRST)
     expect(parts[1]).toBe(`Rule: ${BLOCKED_RULE}`)
     expect(parts[2]).toBe(`Return exactly this schema and nothing outside it:\n${SONNET_SCHEMA}`)
   })
   test('opus: intro, its own rule, the Sonnet schema then the Opus note', () => {
     const prompt = workerPrompt('opus')
     const parts = prompt.split('\n\n')
-    expect(parts).toHaveLength(3)
+    expect(parts).toHaveLength(4)
+    expect(parts[3]).toBe(READ_FIRST)
     expect(parts[1]).toBe(OPUS_RULE)
     expect(parts[2]).toBe(`Return exactly this schema and nothing outside it:\n${SONNET_SCHEMA}\n${OPUS_SCHEMA_NOTE}`)
     expect(prompt).not.toContain(BLOCKED_RULE)
@@ -251,5 +254,54 @@ describe('0.18.0 communication and lead types', () => {
     expect(workerSpecs({ haiku: 'haiku', sonnet: null, opus: 'opus' }, 'normal').map(s => s.name)).toEqual(['haiku-worker', 'opus-worker', 'opus-lead'])
     expect(workerSpecs({ haiku: 'haiku', sonnet: 'sonnet', opus: null }, 'normal').map(s => s.name)).toEqual(['haiku-worker', 'sonnet-worker', 'sonnet-lead'])
     expect(workerSpecs({ haiku: null, sonnet: null, opus: null }, 'normal')).toEqual([])
+  })
+})
+
+describe('0.20.0 effort and the Read instruction', () => {
+  test('the Read sentence is in the sonnet and opus worker and lead prompts, not haiku', () => {
+    expect(READ_FIRST).toBe(
+      'Before you Edit or overwrite an existing file, open it with the Read tool: viewing it through the shell does not count and the edit is refused.',
+    )
+    for (const tier of ['sonnet', 'opus'] as const) {
+      expect(workerPrompt(tier)).toContain(READ_FIRST)
+      expect(leadPrompt(tier, 'concise')).toContain(READ_FIRST)
+    }
+    expect(workerPrompt('haiku', 'concise')).not.toContain(READ_FIRST)
+    expect(workerPrompt('haiku')).not.toContain('Read tool')
+  })
+  test('no effort key at all when every effort is default', () => {
+    for (const s of [...workerSpecs(ALL_ON, 'concise', {}), ...workerSpecs(ALL_ON, 'concise'), ...workerSpecs()]) {
+      expect('effort' in s).toBe(false)
+    }
+  })
+  test('with default efforts the specs equal the ones without the argument', () => {
+    expect(workerSpecs(ALL_ON, 'concise', {})).toEqual(workerSpecs(ALL_ON, 'concise'))
+  })
+  test('each worker and lead gets the effort of its own model', () => {
+    const specs = workerSpecs(ALL_ON, 'concise', { opus: 'max', sonnet: 'low', haiku: 'medium' })
+    expect(specs.map(s => [s.name, s.effort])).toEqual([
+      ['haiku-worker', 'medium'],
+      ['sonnet-worker', 'low'],
+      ['opus-worker', 'max'],
+      ['sonnet-lead', 'low'],
+      ['opus-lead', 'max'],
+    ])
+  })
+  test('a model with no effort set gives no key, others keep theirs', () => {
+    const specs = workerSpecs(ALL_ON, 'concise', { opus: 'high' })
+    expect(specs.filter(s => 'effort' in s).map(s => s.name)).toEqual(['opus-worker', 'opus-lead'])
+  })
+  test('the effort follows the model: sonnet off, the sonnet worker and lead get the opus effort', () => {
+    const specs = workerSpecs({ opus: 'opus', sonnet: 'opus', haiku: 'haiku' }, 'concise', { opus: 'xhigh', sonnet: 'low' })
+    const by = Object.fromEntries(specs.map(s => [s.name, s]))
+    expect(by['sonnet-worker']!.model).toBe('opus')
+    expect(by['sonnet-worker']!.effort).toBe('xhigh')
+    expect(by['sonnet-lead']!.effort).toBe('xhigh')
+    expect(by['opus-worker']!.effort).toBe('xhigh')
+    expect('effort' in by['haiku-worker']!).toBe(false)
+  })
+  test('haiku off: the haiku worker gets the effort of the model it runs on', () => {
+    const specs = workerSpecs({ opus: 'opus', sonnet: 'sonnet', haiku: 'sonnet' }, undefined, { sonnet: 'medium', haiku: 'low' })
+    expect(specs[0]!.effort).toBe('medium')
   })
 })

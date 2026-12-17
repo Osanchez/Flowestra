@@ -2154,6 +2154,39 @@ function deliveryRules(board: Board, req: SpawnRequest, u: Unit): string | null 
 // ---- update-time rules (U1-U8) and finding settlement (pure) ----
 
 /**
+ * 0.20.0 (B2): the parts of an update that are skipped rather than refused, taken off before the
+ * update-time rules and before it is applied: a `mark` of an id that is not a unit of the task, and a
+ * `delivery.renew` of a budget that is not spent (no budget changes). `adjusted` holds one answer line each.
+ */
+export function skipUnappliable(board: Board, update: BoardUpdate): { update: BoardUpdate; adjusted: string[] } {
+  const adjusted: string[] = []
+  if (update.mark === undefined && update.delivery?.renew === undefined) return { update, adjusted }
+  const taskId = given(update.taskId) ? update.taskId : (board.taskId ?? nextTaskId(board))
+  const slot = slotOf(board, taskId)
+  const units = update.units ?? slot?.units ?? []
+  let out: BoardUpdate = update
+  if (update.mark !== undefined) {
+    const kept: Record<string, MarkValue> = {}
+    for (const [id, v] of Object.entries(update.mark)) {
+      if (units.some(u => u.id === id)) kept[id] = v
+      else adjusted.push(`adjusted: mark of "${id}" skipped: it is not a unit of task "${taskId}"`)
+    }
+    if (Object.keys(kept).length !== Object.keys(update.mark).length) {
+      const { mark: _mark, ...rest } = out
+      out = Object.keys(kept).length > 0 ? { ...rest, mark: kept } : rest
+    }
+  }
+  const renew = update.delivery?.renew
+  if (renew !== undefined && slot?.delivery?.exhausted[renew] === undefined) {
+    adjusted.push(`adjusted: delivery renew ${renew} ignored: that budget is not spent`)
+    const { renew: _renew, ...restDelivery } = update.delivery!
+    const { delivery: _delivery, ...rest } = out
+    out = Object.keys(restDelivery).length > 0 ? { ...rest, delivery: restDelivery } : rest
+  }
+  return { update: out, adjusted }
+}
+
+/**
  * The refusal for an AgentBoard update that would leave the board inconsistent,
  * or null. Evaluated against the task the update addresses (its `taskId`, else
  * the active task; a task not on the board yet has only the update's own units).

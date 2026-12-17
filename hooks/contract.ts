@@ -13,6 +13,20 @@ const SECTIONS: { name: string; names: string[] }[] = [
   { name: 'STOP WHEN', names: ['STOP WHEN'] },
 ]
 
+const ALL_NAMES = SECTIONS.flatMap(s => s.names)
+
+/**
+ * The section names a combined heading line gives (0.20.0, B4): the text before the colon, or the whole
+ * line, split at "/", "&", ",", "+" or "and", when every piece is a section name ("ACCEPTANCE / CHECK:").
+ */
+function combinedNames(line: string): string[] {
+  const colon = line.indexOf(':')
+  const head = (colon >= 0 ? line.slice(0, colon) : line).toUpperCase().replace(/[*\s]+$/, '').trim()
+  const pieces = head.split(/\s*(?:[/&,+]|\bAND\b)\s*/).map(p => p.trim().replace(/\s+/g, ' '))
+  if (pieces.length < 2 || pieces.some(p => !ALL_NAMES.includes(p))) return []
+  return pieces
+}
+
 function hasHeading(lines: string[], names: string[]): boolean {
   for (const line of lines) {
     const up = line.toUpperCase()
@@ -21,6 +35,7 @@ function hasHeading(lines: string[], names: string[]): boolean {
       const next = up.charAt(n.length)
       if (!/[\p{L}\p{N}]/u.test(next)) return true
     }
+    if (combinedNames(line).some(p => names.includes(p))) return true
   }
   return false
 }

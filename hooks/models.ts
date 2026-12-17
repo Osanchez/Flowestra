@@ -29,6 +29,22 @@ export const workerModels = (on: Record<Tier, boolean>): WorkerModels => {
   return { opus: pick('opus'), sonnet: pick('sonnet'), haiku: pick('haiku') }
 }
 
+// Per-model effort (0.20.0): keyed by the model a tier runs on, so the effort follows the model.
+export const EFFORT_SETTINGS: Record<Tier, string> = { opus: 'opusEffort', sonnet: 'sonnetEffort', haiku: 'haikuEffort' }
+export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
+export type EffortLevel = (typeof EFFORT_LEVELS)[number]
+export type WorkerEfforts = Partial<Record<Tier, EffortLevel>>
+
+// `default`, a missing value and any unknown value are left out: Claude Code decides.
+export const effortsFromOptions = (options: PluginOptions): WorkerEfforts => {
+  const out: WorkerEfforts = {}
+  for (const t of TIERS) {
+    const v = (options as Record<string, unknown> | null | undefined)?.[EFFORT_SETTINGS[t]]
+    if (typeof v === 'string' && (EFFORT_LEVELS as readonly string[]).includes(v)) out[t] = v as EffortLevel
+  }
+  return out
+}
+
 export const modelsFromOptions = (options: PluginOptions): WorkerModels => workerModels(modelSwitches(options))
 
 export const isSubstituted = (models: WorkerModels): boolean => TIERS.some(t => models[t] !== t)

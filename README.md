@@ -73,6 +73,7 @@ Open `/config`. A change applies from the next session.
 | Opus workers | on, off | on |
 | Sonnet workers | on, off | on |
 | Haiku workers | on, off | on |
+| Opus effort, Sonnet effort, Haiku effort | `default`, `low`, `medium`, `high`, `xhigh`, `max` | `default` |
 | When a worker can't be verified | `start anyway`, `block` | `start anyway` |
 | Mask secrets in the journal | on, off | on |
 | Journal content | `full`, `capped`, `index` | `full` |

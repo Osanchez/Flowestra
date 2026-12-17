@@ -40,6 +40,12 @@ function accepted(input: unknown): BoardUpdate {
   return parsed.update
 }
 
+function adjustedOf(input: unknown): string[] {
+  const parsed = parseBoardUpdate(input)
+  if (!parsed.ok) throw new Error(`expected accept, got: ${parsed.reason}`)
+  return parsed.adjusted
+}
+
 function refused(input: unknown): string {
   const parsed = parseBoardUpdate(input)
   if (parsed.ok) throw new Error(`expected refusal, got: ${JSON.stringify(parsed.update)}`)
@@ -101,10 +107,10 @@ describe('parseBoardUpdate: task', () => {
     const task = 'x'.repeat(120)
     expect(accepted({ task: `  ${task}  ` }).task).toBe(task)
   })
-  test('refuses 121 characters', () => {
-    expect(refused({ task: 'x'.repeat(121) })).toBe(
-      'field "task" is 121 characters after trimming; at most 120 are allowed',
-    )
+  test('0.20.0 (B1): shortens 121 characters to 120 ending in an ellipsis, and says so', () => {
+    expect(accepted({ task: 'x'.repeat(121) }).task).toBe(`${'x'.repeat(119)}…`)
+    expect(adjustedOf({ task: 'x'.repeat(121) })).toEqual(['adjusted: field "task" shortened to 120 characters'])
+    expect(adjustedOf({ task: 'x'.repeat(120) })).toEqual([])
   })
   test('refuses an empty or blank task', () => {
     expect(refused({ task: '' })).toMatch(/^field "task" is empty/)
@@ -184,10 +190,13 @@ describe('parseBoardUpdate: units', () => {
       'Write state reducers now',
     )
   })
-  test('refuses a 5-word label, saying how many words and the limit', () => {
-    expect(refused({ units: [unit('a'), unit('b', { label: 'Write the state reducer tests' })] })).toBe(
-      'unit "b" (units[1]): field "label" has 5 words ("Write the state reducer tests"); at most 4 are allowed',
-    )
+  test('0.20.0 (B1): a 5-word label is cut to its first 4 words, and says so', () => {
+    const input = { units: [unit('a'), unit('b', { label: 'Write the state reducer tests' })] }
+    expect(accepted(input).units?.[1]?.label).toBe('Write the state reducer')
+    expect(adjustedOf(input)).toEqual(['adjusted: unit "b" label shortened to 4 words: "Write the state reducer"'])
+  })
+  test('0.20.0 (B1): two labels that cut to the same words are still refused as repeats', () => {
+    expect(refused({ units: [unit('a', { label: 'Write the state reducer tests' }), unit('b', { label: 'Write the state reducer docs' })] })).toMatch(/label "Write the state reducer" repeats unit "a"'s/)
   })
   test('refuses an empty or missing label', () => {
     expect(refused({ units: [unit('a', { label: ' ' })] })).toMatch(/^unit "a" \(units\[0\]\): field "label" must be a non-empty string/)
@@ -416,12 +425,13 @@ describe('parseBoardUpdate: a unit with a tier', () => {
       `${at}field "audit" names tier "cheap" but the unit's tier is "haiku"`,
     )
   })
-  test('refuses an audit over 500 characters after trimming, accepts exactly 500', () => {
-    const long = `${'x'.repeat(491)}|haiku|y|z`
-    expect(long.length).toBe(501)
-    expect(refused({ units: [tiered('s', { audit: `  ${long}  ` })] })).toBe(
-      `${at}field "audit" is 501 characters after trimming; at most 500 are allowed`,
-    )
+  test('0.20.0 (B1): an audit over 500 characters has its longest part shortened, keeping four parts; accepts exactly 500', () => {
+    const long = `t | haiku | ${'r'.repeat(290)} | ${'c'.repeat(300)}`
+    const got = accepted({ units: [tiered('s', { audit: long })] }).units?.[0]?.audit ?? ''
+    expect(got.length).toBe(500)
+    expect(got.split(' | ').length).toBe(4)
+    expect(got).toBe(`t | haiku | ${'r'.repeat(290)} | ${'c'.repeat(194)}…`)
+    expect(adjustedOf({ units: [tiered('s', { audit: long })] })).toEqual(['adjusted: unit "s" audit shortened to 500 characters (its check part)'])
     const exact = `${'x'.repeat(490)}|haiku|y|z`
     expect(accepted({ units: [tiered('s', { audit: `  ${exact} ` })] }).units?.[0]?.audit).toBe(`${'x'.repeat(490)} | haiku | y | z`)
   })
@@ -552,7 +562,7 @@ describe('answers', () => {
       'implement', 'tests', 'fix', 'explore', 'summarize', 'review', 'docs',
       'design', 'debug', null,
     ])
-    expect(items.properties.audit?.maxLength).toBe(500)
+    expect(items.properties.audit?.maxLength).toBeUndefined() // 0.20.0: shortened, not refused
     expect(items.properties.audit?.type).toEqual(['string', 'null'])
     expect(items.properties.verdict?.enum).toEqual(['accepted', 'rejected', null])
     expect(items.properties.spec?.maxLength).toBe(500)
@@ -611,7 +621,7 @@ describe('answers', () => {
   test('answerBoardCall takes the tool.call event, reserved keys and all', () => {
     expect(
       answerBoardCall({ tool: BOARD_TOOL_FULL_NAME, tool_use_id: 'tu1', agentId: undefined, phase: 'testing', wave: 1 }),
-    ).toEqual({ update: { phase: 'testing', wave: 1 }, line: 'board updated: phase testing, wave 1' })
+    ).toEqual({ update: { phase: 'testing', wave: 1 }, line: 'board updated: phase testing, wave 1', adjusted: [] })
   })
   test('answerBoardCall denies with the reason, and gives no update', () => {
     const answer = answerBoardCall({ tool: BOARD_TOOL_FULL_NAME, tool_use_id: 'tu2', phase: 'later' })
@@ -916,7 +926,8 @@ describe('0.18.0: findings and mark', () => {
     const note = `${itemAt('f')}field "note" must be a non-empty string of at most 200 characters, got `
     expect(refused({ findings: [{ id: 'f', note: '  ' }] })).toBe(`${note}"  "`)
     expect(refused({ findings: [{ id: 'f', note: 4 }] })).toBe(`${note}4`)
-    expect(refused({ findings: [{ id: 'f', note: 'x'.repeat(201) }] })).toContain(note)
+    expect(accepted({ findings: [{ id: 'f', note: 'x'.repeat(201) }] }).findings?.[0]?.note).toBe(`${'x'.repeat(199)}…`) // 0.20.0 (B1)
+    expect(adjustedOf({ findings: [{ id: 'f', note: 'x'.repeat(201) }] })).toEqual(['adjusted: finding "f" note shortened to 200 characters'])
     const blocks = `${itemAt('f')}field "blocks" must be a non-empty array of unit ids, got `
     expect(refused({ findings: [{ id: 'f', blocks: 'u' }] })).toBe(`${blocks}"u"`)
     expect(refused({ findings: [{ id: 'f', blocks: [] }] })).toBe(`${blocks}an array`)
@@ -950,7 +961,7 @@ describe('0.18.0: findings and mark', () => {
     const item = props.findings?.items as { additionalProperties: unknown; required: unknown; properties: Record<string, Record<string, unknown>> }
     expect(item.additionalProperties).toBe(false)
     expect(item.required).toEqual(['id'])
-    expect(item.properties.note?.maxLength).toBe(200)
+    expect(item.properties.note?.maxLength).toBeUndefined() // 0.20.0: shortened, not refused
     const unitProps = ((props.units?.items as Record<string, unknown>).properties) as Record<string, Record<string, unknown>>
     expect(unitProps.check?.enum).toEqual(['targeted', 'integration', 'full', null])
     expect(unitProps.resource).toMatchObject({ type: 'array', maxItems: 4 })
@@ -1051,9 +1062,9 @@ describe('0.19.0: delivery', () => {
     expect(refused({ delivery: {} })).toBe(MSG('an object'))
     expect(refused({ delivery: { mode: 'fast' } })).toBe(MSG('an object'))
     expect(refused({ delivery: { run: '' } })).toBe(MSG('an object'))
-    expect(refused({ delivery: { run: 'r'.repeat(401) } })).toBe(MSG('an object'))
-    expect(refused({ delivery: { limits: 'l'.repeat(401) } })).toBe(MSG('an object'))
-    expect(refused({ delivery: { shortfall: 's'.repeat(201) } })).toBe(MSG('an object'))
+    // 0.20.0 (B1): over-long run, limits and shortfall are shortened, not refused
+    expect(accepted({ delivery: { run: 'r'.repeat(401), limits: 'l'.repeat(401), shortfall: 's'.repeat(201) } }).delivery).toEqual({ run: `${'r'.repeat(399)}…`, limits: `${'l'.repeat(399)}…`, shortfall: `${'s'.repeat(199)}…` })
+    expect(adjustedOf({ delivery: { run: 'r'.repeat(401), shortfall: 's'.repeat(201) } })).toEqual(['adjusted: delivery run shortened to 400 characters', 'adjusted: delivery shortfall shortened to 200 characters'])
     expect(refused({ delivery: { renew: 'tokens' } })).toBe(MSG('an object'))
     expect(refused({ delivery: { mode: 'standard', state: 'validated' } })).toBe(MSG('an object'))
     expect(accepted({ delivery: { run: 'r'.repeat(400), shortfall: 's'.repeat(200) } }).delivery).toBeDefined()
@@ -1063,9 +1074,9 @@ describe('0.19.0: delivery', () => {
     expect(props.delivery).toMatchObject({ type: 'object', additionalProperties: false, minProperties: 1 })
     expect(props.delivery!.properties.mode.enum).toEqual(['experimental', 'standard', 'production'])
     expect(props.delivery!.properties.renew.enum).toEqual(['investigations', 'reviews', 'remediation', 'expensive', 'blocking', 'nested'])
-    expect(props.delivery!.properties.run.maxLength).toBe(400)
-    expect(props.delivery!.properties.limits.maxLength).toBe(400)
-    expect(props.delivery!.properties.shortfall.maxLength).toBe(200)
+    expect(props.delivery!.properties.run.maxLength).toBeUndefined() // 0.20.0: shortened, not refused
+    expect(props.delivery!.properties.limits.maxLength).toBeUndefined()
+    expect(props.delivery!.properties.shortfall.maxLength).toBeUndefined()
     const unitProps = props.units!.items.properties as Record<string, Record<string, any>>
     expect(unitProps.proves).toMatchObject({ type: 'array', maxItems: 4, items: { enum: ['build', 'critical', 'regression', 'release'] } })
     expect(unitProps.onPath).toMatchObject({ additionalProperties: false, required: ['why', 'alternative'] })

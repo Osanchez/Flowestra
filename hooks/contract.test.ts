@@ -3,6 +3,15 @@ import { describe, expect, test } from 'claude-code/testing'
 import { assignmentBlock, missingSections } from './contract'
 
 describe('missingSections', () => {
+  test('a heading line may combine sections (0.20.0, B4)', () => {
+    expect(missingSections('TASK\nx\nSCOPE: y\nACCEPTANCE / CHECK: z\nSTOP WHEN: s')).toEqual([])
+    expect(missingSections('TASK & SCOPE\nx\n**Acceptance, Check**\nz\nStop when: s')).toEqual([])
+    expect(missingSections('TASK\nSCOPE\nACCEPTANCE + CHECK and STOP WHEN: all')).toEqual([])
+  })
+  test('prose naming sections does not count as a heading', () => {
+    expect(missingSections('TASK\nSCOPE: y\nRun it, then the tests and check: soon\nSTOP WHEN: s')).toEqual(['ACCEPTANCE', 'CHECK'])
+    expect(missingSections('TASK: a\nSCOPE: b\nACCEPTANCE: c\nSTOP WHEN: the acceptance / check passes')).toEqual(['CHECK'])
+  })
   test('plain headings', () => {
     expect(missingSections('TASK\nx\nSCOPE: y\nACCEPTANCE: z\nCHECK: c\nSTOP WHEN: s')).toEqual([])
   })

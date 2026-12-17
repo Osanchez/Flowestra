@@ -14,6 +14,7 @@ import {
   loadLedger,
   overlap,
   parsePatterns,
+  runnableSegments,
   saveLedger,
   stableHash,
   treeFingerprint,
@@ -540,14 +541,11 @@ describe('delivery rules (X1-X5, AS1)', () => {
     expect(beforeCall(l, bash('npm test', { task: t, agent: 'a1' }), at)).toBeNull()
     expect(beforeCall(l, bash('npm test'), at)).toBeNull()
   })
-  test('X1b wants a timeout or background for launch and profile; text exact', () => {
+  test('G5: launch and profile runs no longer need a stopping condition', () => {
     const l = newLedger()
-    const d = beforeCall(l, bash('npm run dev', { agent: 'a1' }), at)
-    expect(d?.deny).toBe('Flowestra: a launch run needs a stopping condition: give it a timeout or run it in the background.')
-    expect(beforeCall(l, { agent: 'a1', tool: 'Bash', input: { command: 'npm run dev', timeout: 30000 } }, at)).toBeNull()
-    expect(beforeCall(l, bash('npm run dev', { agent: 'a1', background: true }), at)).toBeNull()
+    expect(beforeCall(l, bash('npm run dev', { agent: 'a1' }), at)).toBeNull()
     expect(beforeCall(l, bash('docker compose up -d', { agent: 'a1' }), at)).toBeNull()
-    expect(beforeCall(l, bash('hyperfine x', { agent: 'a1' }), at)?.deny).toContain('a profile run needs')
+    expect(beforeCall(l, bash('hyperfine x', { agent: 'a1' }), at)).toBeNull()
   })
   test('X4 holds past the expensive budget; text exact', () => {
     const l = newLedger()
@@ -582,13 +580,13 @@ describe('delivery rules (X1-X5, AS1)', () => {
     expect(beforeCall(l, c(0), at)?.kind ?? null).not.toBe('async')
     expect(beforeCall(l, c(1, { task: null }), at)).toBeNull()
   })
-  test('rules run in the order X3, X5, X1, X1b, X4, AS1, X2, before P2', () => {
+  test('rules run in the order X3, X5, X1, X4, AS1, X2, before P2', () => {
     const l = newLedger()
     expect(beforeCall(l, bash('make clean', { task: task() }), at)?.kind).toBe('invalidate')
     const t = task({ expensive: { used: 5, limit: 2 } })
     expect(beforeCall(l, bash('hyperfine x', { task: t }), at)?.deny).toContain('benchmarking waits')
     expect(beforeCall(l, bash('hyperfine x', { task: task({ implemented: true, expensive: t.expensive }) }), at)?.deny).toContain('an expensive profile run states')
-    expect(beforeCall(l, bash('hyperfine x', { task: t, description: 'Profile: expect fast' }), at)?.deny).toContain('stopping condition')
+    expect(beforeCall(l, bash('hyperfine x', { task: t, description: 'Profile: expect fast' }), at)?.deny).toContain('has used its 2 expensive')
     expect(beforeCall(l, bash('make', { task: t, description: 'expect ok', readyAtStart: ['U1'] }), at)?.deny).toContain('has used its 2 expensive')
     expect(beforeCall(l, bash('make', { readyAtStart: ['U1'] }), at)?.kind).toBe('async')
     afterCall(l, bash('make', { start: T0, cwd: '/r', agent: 'a1' }), ok('o', 'unset'), T0 + 90 * S)
@@ -832,5 +830,111 @@ describe('0.19.1 C4 repository patterns', () => {
     const plain = newLedger()
     afterCall(plain, bash('just build', { agent: 'a1', cwd: '/repo', start: T0 }), ok('out', 'unset'), T0 + 5 * S)
     expect(beforeCall(plain, bash('just build', { agent: 'a2', cwd: '/repo' }), T0 + 10 * S)).toBeNull()
+  })
+})
+
+describe('0.20.0 G1-G4 command guard', () => {
+  const nulls = [
+    "python3 - <<'EOF'\nprint(box(bench))\nos.system('make clean')\nrun('uvicorn app')\n# cargo test\nEOF",
+    'git show HEAD -- scripts/bench.ps1',
+    'cp a/bench.jpg b/',
+    'git commit -m "Run cargo build and npm test"',
+    'grep -rn "uvicorn\\|StreamHandler" api/app',
+    "cat > run.sh <<'EOF'\nmake clean\nEOF",
+    'aws --profile prod s3 ls',
+    'python3 -c "print(\'make clean\')"',
+    'pytest "tests/a.py"',
+    'docker compose up -d',
+    'echo "make clean" # cargo build',
+    "cat <<<'make clean'",
+    'make test > log.txt 2>&1',
+  ]
+  for (const cmd of nulls) test(`${JSON.stringify(cmd)} is no class`, () => expect(commandClass(cmd)).toBeNull())
+  const hits: [string, ReturnType<typeof commandClass>][] = [
+    ['cd x && make clean', 'invalidate'],
+    ['FOO=1 timeout 60 cargo build', 'build'],
+    ["ssh host 'cargo build --release'", 'build'],
+    ['ssh -p 22 host cargo build', 'build'],
+    ['bash -lc "npm test"', 'suite'],
+    ["bash <<'EOF'\necho hi\ncargo build\nEOF", 'build'],
+    ['python3 -m pytest', 'suite'],
+    ['cargo bench', 'profile'],
+    ['python3 scripts/bench.py', 'profile'],
+    ['rm -rf "build"', 'invalidate'],
+    ['git clean -fdx', 'invalidate'],
+    ['docker compose up', 'launch'],
+    ['x=$(make clean)', 'invalidate'],
+    ['git status && npm test 2>&1 | tail -5', 'suite'],
+    ['sudo -u me nice -n 5 make', 'build'],
+    ['if true; then make clean; fi', 'invalidate'],
+    ['(cd x; make)', 'build'],
+    ['{ npm test; }', 'suite'],
+    ['eval "cargo build"', 'build'],
+    ['echo "$(make clean)"', 'invalidate'],
+    ['npx jest', 'suite'],
+    ['uv run pytest', 'suite'],
+    ['docker compose exec api pytest', 'suite'],
+    ['node --profile x.js', 'profile'],
+    ['npm run bench', 'profile'],
+    ['./bench.sh', 'profile'],
+    ['rm -rf ~/Library/shader_cache', 'invalidate'],
+    ['ls && docker compose up -d && docker compose up', 'launch'],
+    ['docker run --rm --network none -v $PWD:/w img python -c "print(1)"', null],
+    ['docker run --rm -v $PWD:/w -w /w img python -m pytest -q', 'suite'],
+    ['docker run --rm -v $PWD:/w -w /w img python -m pytest -q tests/test_a.py', null],
+    ['docker run --rm -v $PWD:/w img sh -c "npm ci && npm run build"', 'build'],
+    ['docker run --rm img', 'launch'],
+    ['docker run -d img', null],
+    ['docker run -d img make', null],
+    ["docker run --rm --entrypoint '' img python -", null],
+    ['docker run --rm --entrypoint=cargo img build', 'build'],
+    ['docker compose -f a.yml run --rm api pytest', 'suite'],
+    ['docker compose up', 'launch'],
+    ['python3 -m pytest --version', null],
+    ['docker exec box ls', null],
+  ]
+  for (const [cmd, cls] of hits) test(`${JSON.stringify(cmd)} is ${cls}`, () => expect(commandClass(cmd)).toBe(cls))
+  test('runnableSegments: heads first, quoted text with whitespace neutral, never throws', () => {
+    expect(runnableSegments('A=1 sudo time make -j4 && echo "a b" | wc -l')).toEqual(['make -j4', 'echo _quoted_', 'wc -l'])
+    expect(runnableSegments('ls 2>&1; foo &> out & bar')).toEqual(['ls', 'foo', 'bar'])
+    for (const bad of ['echo "unterminated', "cat <<'EOF'\nno end", 'x=$(make', 'echo `make', "bash -c 'a", '', '\\', '<<', '$(((((']) {
+      expect(() => runnableSegments(bad)).not.toThrow()
+      expect(() => commandClass(bad)).not.toThrow()
+    }
+    expect(commandClass("cat <<'EOF'\nmake clean")).toBeNull()
+  })
+  test('linear-ish on long input', () => {
+    const big = 'echo "a b" && '.repeat(20000) + 'make clean'
+    const t = Date.now()
+    expect(commandClass(big)).toBe('invalidate')
+    expect(Date.now() - t).toBeLessThan(2000)
+  })
+  test('repository patterns apply to non-inert segments only', () => {
+    const extra = parsePatterns(JSON.stringify({ build: ['^just go'], suite: ['tally'] }))
+    expect(commandClass('cd x && just go', extra)).toBe('build')
+    expect(commandClass('echo tally', extra)).toBeNull()
+    expect(commandClass('python3 tally.py', extra)).toBe('suite')
+  })
+  test('beforeCall classifies the raw command (newlines intact)', () => {
+    const l = newLedger()
+    expect(beforeCall(l, bash("cat > a.sh <<'EOF'\nmake clean\nEOF"), T0)).toBeNull()
+    expect(beforeCall(l, bash('cd x\nmake clean'), T0)?.kind).toBe('invalidate')
+  })
+})
+
+describe('0.20.0 G6 polling skips Read, denied and empty results', () => {
+  test('none of them records or refuses', () => {
+    const l = newLedger()
+    const read: CallInfo = { agent: 'main', tool: 'Read', input: { file_path: '/a' } }
+    for (let i = 1; i <= 3; i++) afterCall(l, read, ok('same'), T0 + i * S)
+    expect(beforeCall(l, read, T0 + 4 * S)).toBeNull()
+    const peek = mcp('mcp__s__peek', { a: 1 })
+    afterCall(l, peek, ok(''), T0 + S)
+    afterCall(l, peek, ok('  '), T0 + 2 * S)
+    expect(beforeCall(l, peek, T0 + 3 * S)).toBeNull()
+    const d = newLedger()
+    afterCall(d, peek, { ...ok('same'), denied: true }, T0 + S)
+    afterCall(d, peek, { ...ok('same'), denied: true }, T0 + 2 * S)
+    expect(beforeCall(d, peek, T0 + 3 * S)).toBeNull()
   })
 })

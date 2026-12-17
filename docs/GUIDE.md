@@ -152,6 +152,8 @@ Installing the mod gives the main session the routing policy, the workers, the g
 
    When no model is on for a tier, work routed to it is refused and the orchestrator does it itself or asks you. A change applies from the next session.
 
+   **Effort.** The rows "Opus effort", "Sonnet effort" and "Haiku effort" (`default`, `low`, `medium`, `high`, `xhigh` or `max`; `default` by default) set the effort of the workers and leads that run on that model. The effort follows the model: with Sonnet off, Sonnet-tier work runs on Opus at the Opus effort. `default` leaves the effort to Claude Code. The main session's effort is never changed. A change applies from the next session.
+
    "When a worker can't be verified" (`start anyway` by default): `block` refuses a worker the gate could not check instead of letting it start unchecked.
 3. **Choose how much is said, and how deep workers may nest.** Open `/config`. "Communication" is `concise` by default: results, not narration, with empty report sections left out and a message to you at milestones, blockers, decisions and completion. `normal` allows short progress notes; `verbose` explains progress and reasoning as work goes. Critical errors, safety information and unresolved correctness concerns are never shortened. "Nested worker depth" is `1` by default: a worker whose unit allows it may start workers that start no more. `2` or `3` is the deepest any unit may allow. Nesting stays off for every unit that does not carry `delegate`. A change applies from the next session.
 4. **Choose what the journal keeps.** Open `/config` and set "Mask secrets in the journal" (on by default) and "Journal content" (`full` by default, or `capped`, or `index`). A change applies from the next session. Nothing is deleted automatically; see `/journal` below.
@@ -191,7 +193,7 @@ What a declaration looks like, through the `AgentBoard` tool the mod registers:
 }
 ```
 
-A worker is linked to its unit by the Agent call's `name` (the unit id) or, where the Agent tool takes no name, by a description equal to the unit's label.
+A worker is linked to its unit by the Agent call's `name` (the unit id) or, where the Agent tool takes no name, by a description equal to the unit's label (or to the label as first sent, before the board shortened it).
 
 ## The `AgentBoard` tool
 
@@ -209,7 +211,7 @@ Send board updates with the next real action (a unit may be declared in the resp
 | `findings` | Things a worker noticed outside its brief, each with a class (blocking, relevant, deferred or unverified), a note and, for blocking ones, the units it holds. Sent on their own, they update by id |
 | `mark` | Sets verdicts (accepted, rejected) or states (pending, done, failed) by unit id without resending the units list |
 
-Each unit has an `id`, a `label` of one to four words, a `wave` and optional `dependsOn`. A unit a worker carries out also has:
+Each unit has an `id`, a `label` of one to four words (a longer one is cut to its first four), a `wave` and optional `dependsOn`. A unit a worker carries out also has:
 
 | Field | Meaning |
 |---|---|
@@ -226,6 +228,8 @@ Each unit has an `id`, a `label` of one to four words, a `wave` and optional `de
 | `delegate` | Lets a sonnet or opus unit start nested workers: how many, and how deep (up to the "Nested worker depth" setting) |
 
 A unit the orchestrator carries out itself has no tier and takes `declared` (pending, done or failed) instead.
+
+**Adjustments instead of refusals.** Free text that is too long is shortened, not refused: a label to its first four words; the task, a finding's note, the audit line and the delivery's run, limits and shortfall to their maximum, ending in `…` (an audit line keeps its four parts; the longest is shortened). A `mark` of an id that is not a unit of the task is skipped and the rest applies; a `delivery.renew` of a budget that is not spent is ignored. Each adjustment is one line in the tool's answer, for example `adjusted: unit "c0b" label shortened to 4 words: "Check K13 R7 F6"`, and an update whose only content was skipped still succeeds. Budget numbers, ids, enums, paths and `ran` stay strict, and every approval, spec, dependency, blocking-finding and phase-done refusal stays.
 
 ## Delivery modes (0.19.0)
 
@@ -279,7 +283,8 @@ A spent budget refuses the next such start with the choices: deliver, defer, iso
 | An expensive build, suite, launch or profile run from the lead whose description does not say what it expects (the word "expect") | Say it, for example "Full suite, expect all pass" |
 | A build or suite already run in the same folder with no source change since, within four hours | `Rerun:` |
 | A foreground expensive command while units are ready to start | Run it in the background, or `Blocking:` and what waits on it |
-| A launch or profile run with no timeout and not in the background | Give it a timeout |
+
+**How the guard reads a command (0.20.0).** Only what the command line runs is classified. The command is split at `;`, `&&`, `||`, `|`, `&`, newlines and the inside of `$(...)`, backticks, `(...)` and `{...}`; comments, heredoc bodies and here-strings are not read (a heredoc fed to bash, sh, zsh or ssh is read as commands), nor quoted text holding spaces. `sudo`, `env`, `time`, `timeout N`, `xargs` and similar wrappers are skipped, and `bash -c`, `eval` and the remote command of `ssh` are read as commands. A segment headed by a reading or file tool (cat, sed, grep, ls, cp, echo, git, gh, jq and the like; `python -c`) is never held. `bench` or `--profile` counts only where it names what runs, so a file or commit message that mentions a build, a suite or a benchmark is not held. The earlier rule that a launch or profile run needs a timeout is gone: a foreground command already has Claude Code's default timeout.
 
 A full check unit started from the lead while other units are ready runs in the background, and the lead is told when it ends. After a compaction the lead is handed the delivery state, so it does not lose it.
 
@@ -304,7 +309,7 @@ Findings gain the class `correction`. A finding whose remediation budget is spen
 { "build": ["^make all"], "suite": ["\\bpytest\\b"], "launch": [], "profile": [], "invalidate": [], "inventory": [] }
 ```
 
-The keys are `build`, `suite`, `launch`, `profile`, `invalidate` and `inventory`; each holds a list of regex sources, compiled case-insensitive. The built-in classes come first; the repository's patterns are tried only when none matches, in the order invalidate, build, suite, launch, profile, inventory. Invalid JSON, unknown keys, non-strings, sources that do not compile and sources over 200 characters are ignored, and at most 50 patterns are kept in all. The file is read once per folder; a missing or unreadable file adds nothing.
+The keys are `build`, `suite`, `launch`, `profile`, `invalidate` and `inventory`; each holds a list of regex sources, compiled case-insensitive. The built-in classes come first; the repository's patterns are tried only when none matches, against each segment the guard reads (see above), in the order invalidate, build, suite, launch, profile, inventory. Invalid JSON, unknown keys, non-strings, sources that do not compile and sources over 200 characters are ignored, and at most 50 patterns are kept in all. The file is read once per folder; a missing or unreadable file adds nothing.
 
 **Limitations of delivery tracking.**
 
@@ -369,14 +374,14 @@ Each task folder also holds state.bak.json, a backup of its state file. The work
 - **The built-in agent types listed above are unavailable** while the mod is loaded, to the main session and to every agent it starts. A skill that starts agents through the Agent tool is refused unless a unit covers each one; a skill that runs in its own agent is not checked (see "What the gate does not check").
 - **The gate governs agent starts, not everything a session does.** It checks the agents Claude Code tells mods about; the exceptions above are shown, not refused, and a fault in the mod lets spawns through unchecked unless "When a worker can't be verified" is set to block. Every such case is on the board and in the audit file.
 - **Other mods that start agents of their own** go through the same gate, and are refused unless a unit covers them.
-- **Polling is held.** A read-only call that returned the same result twice in a row is refused for up to 120 seconds. Do other work or wait for the completion notice. Calls that act, such as a click or a write, are never held for this.
+- **Polling is held.** A read-only call that returned the same result twice in a row is refused for up to 120 seconds. `Read` calls, denied calls and empty results are never counted. Do other work or wait for the completion notice. Calls that act, such as a click or a write, are never held for this.
 - **An unchanged long command is not rerun.** A foreground command that ran for a minute or more is refused if run again with no edit or writing command in between. Start the call's description with `Rerun:` and a reason to run it anyway.
 - **MCP failures are classified.** A failing MCP call is sorted as invalid arguments, a missing parameter, an unsupported tool, a permission, a transport failure, a timeout, a conflict, a wrong state or the tool's own error, and the worker gets one short line on the first of each kind. The same call is refused when it failed for a reason that an unchanged retry cannot fix.
 - **Only read-only MCP calls are retried.** A call the tool declares read-only is retried a bounded number of times after a transport failure, a timeout or a conflict. Nothing else is retried automatically.
 - **Repeated failures are held.** Three failures in a row with the same error hold that tool for that worker for 120 seconds, or until another call to the same server succeeds.
 - **A timeout is reconciled before a repeat.** If a call that may change something times out, the identical call is refused once until a call to the same server has succeeded, so its effect can be checked first.
 - **Nested delegation is off by default.** Only a unit with `delegate` gets a worker that may start others, within the "Nested worker depth" setting; nested workers must be Flowestra workers at or below the unit's tier.
-- **Briefs to Flowestra workers need sections.** A brief must state TASK, SCOPE, ACCEPTANCE (or TARGETS or DELIVERABLE), CHECK and STOP WHEN, each on a line of its own, or the start is refused. Other agent types are not checked.
+- **Briefs to Flowestra workers need sections.** A brief must state TASK, SCOPE, ACCEPTANCE (or TARGETS or DELIVERABLE), CHECK and STOP WHEN, each on a line of its own, or the start is refused. One heading may name several sections, as in `ACCEPTANCE / CHECK:`. Other agent types are not checked.
 - **The mod is generic.** It contains nothing specific to any project.
 
 ## Development

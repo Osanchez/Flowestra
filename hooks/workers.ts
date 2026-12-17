@@ -10,7 +10,7 @@ import type { AgentSpec, EngineInterface } from 'claude-code'
 
 import type { Tier, WorkerModels } from '../types'
 import { type CommMode } from './comms'
-import { ALL_ON, tierTitle } from './models'
+import { ALL_ON, tierTitle, type WorkerEfforts } from './models'
 import { BLOCKED_RULE, HAIKU_SCHEMA, OPUS_SCHEMA_NOTE, SONNET_SCHEMA, TIERS } from './policy'
 
 export const PLUGIN_NAME = 'flowestra'
@@ -74,10 +74,14 @@ export const WORKER_COMM: Record<CommMode, string> = {
   verbose: NEVER_SHORTEN,
 }
 
+export const READ_FIRST =
+  'Before you Edit or overwrite an existing file, open it with the Read tool: viewing it through the shell does not count and the edit is refused.'
+
 function promptWith(intro: string, tier: Tier, comm?: CommMode): string {
   const rule = tier === 'opus' ? OPUS_RULE : `Rule: ${BLOCKED_RULE}`
   const schema = `Return exactly this schema and nothing outside it:\n${SCHEMA_BY_TIER[tier]}`
   const parts = [intro, rule, schema]
+  if (tier !== 'haiku') parts.push(READ_FIRST)
   if (comm) parts.push(WORKER_COMM[comm])
   return parts.join('\n\n')
 }
@@ -111,10 +115,12 @@ function describedFor(tier: Tier, runsOn: Tier): string {
 /**
  * The worker types of the available tiers, in the order haiku, sonnet, opus
  * (a tier with no model on is left out). Each runs on `models[tier]` and keeps
- * its own tier's tools, prompt and schema. Pure.
+ * its own tier's tools, prompt and schema, and the effort of the model it runs on. Pure.
  */
-export function workerSpecs(models: WorkerModels = ALL_ON, comm?: CommMode): AgentSpec[] {
+export function workerSpecs(models: WorkerModels = ALL_ON, comm?: CommMode, efforts: WorkerEfforts = {}): AgentSpec[] {
   const specs: AgentSpec[] = []
+  // The effort of the model a spec runs on; no `effort` key when that model has none.
+  const effortOf = (runsOn: Tier): { effort?: string } => (efforts[runsOn] ? { effort: efforts[runsOn] } : {})
   const haiku = models.haiku
   if (haiku !== null) {
     specs.push({
@@ -122,6 +128,7 @@ export function workerSpecs(models: WorkerModels = ALL_ON, comm?: CommMode): Age
       description: describedFor('haiku', haiku),
       prompt: workerPrompt('haiku', comm),
       model: haiku,
+      ...effortOf(haiku),
       tools: WORKER_TOOLS.haiku,
       omitClaudeMd: true,
     })
@@ -133,6 +140,7 @@ export function workerSpecs(models: WorkerModels = ALL_ON, comm?: CommMode): Age
       description: describedFor('sonnet', sonnet),
       prompt: workerPrompt('sonnet', comm),
       model: sonnet,
+      ...effortOf(sonnet),
       tools: WORKER_TOOLS.sonnet,
     })
   }
@@ -143,6 +151,7 @@ export function workerSpecs(models: WorkerModels = ALL_ON, comm?: CommMode): Age
       description: describedFor('opus', opus),
       prompt: workerPrompt('opus', comm),
       model: opus,
+      ...effortOf(opus),
       disallowedTools: OPUS_DISALLOWED,
     })
   }
@@ -156,6 +165,7 @@ export function workerSpecs(models: WorkerModels = ALL_ON, comm?: CommMode): Age
         description: leadDescription('sonnet'),
         prompt: leadPrompt('sonnet', comm),
         model: sonnet,
+        ...effortOf(sonnet),
         tools: [...WORKER_TOOLS.sonnet, 'Agent'],
       })
     }
@@ -165,6 +175,7 @@ export function workerSpecs(models: WorkerModels = ALL_ON, comm?: CommMode): Age
         description: leadDescription('opus'),
         prompt: leadPrompt('opus', comm),
         model: opus,
+        ...effortOf(opus),
         disallowedTools: ['Workflow'],
       })
     }
@@ -177,8 +188,8 @@ export function workerSpecs(models: WorkerModels = ALL_ON, comm?: CommMode): Age
  * hook (`$.agent.register` rejects until the session binds there). Never
  * throws: a type that fails to register is logged and the others still are.
  */
-export async function registerWorkers($: EngineInterface, models: WorkerModels = ALL_ON): Promise<void> {
-  for (const spec of workerSpecs(models)) {
+export async function registerWorkers($: EngineInterface, models: WorkerModels = ALL_ON, efforts: WorkerEfforts = {}): Promise<void> {
+  for (const spec of workerSpecs(models, undefined, efforts)) {
     try {
       await $.agent.register(spec)
     } catch (error) {

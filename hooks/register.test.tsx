@@ -2862,15 +2862,62 @@ test('0.18.0: a guard that throws lets the tool run and its result stand', async
   expect(r.deny).toBeUndefined()
 })
 
-test('0.18.0: AgentBoard refuses an update the board rules forbid (U1) and keeps the board', async ($, on) => {
+test('0.20.0 (B2): a mark of an unknown unit is skipped with a note; the rest of the update applies', async ($, on) => {
   const w = world()
   engine(on, w)
   await start($)
-  await declare($, w, [unit('s1')])
+  await declare($, w, [unit('s1'), unit('s2')])
   const before = boardOf(w)
-  const r: any = await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, mark: { ghost: 'accepted' } } as any)
-  expect(r.deny).toBe('field "mark": unit "ghost" is not a unit of task "task-1"')
-  expect(boardOf(w)).toEqual(before)
+  const only: any = await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, mark: { ghost: 'accepted' } } as any)
+  expect(only.deny).toBeUndefined()
+  expect(only.result).toContain('adjusted: mark of "ghost" skipped: it is not a unit of task "task-1"')
+  expect(boardOf(w).units).toEqual(before.units)
+  const mixed: any = await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, wave: 2, mark: { ghost: 'accepted', s1: 'rejected' } } as any)
+  expect(mixed.deny).toBeUndefined()
+  expect(mixed.result).toContain('adjusted: mark of "ghost" skipped')
+  expect(boardOf(w).wave).toBe(2)
+  expect(boardOf(w).units.find(u => u.id === 's1')?.verdict).toBe('rejected')
+  expect(boardOf(w).units.find(u => u.id === 's2')?.verdict ?? null).toBeNull()
+  // a mark rule other than the unknown id still refuses
+  const tiered: any = await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, mark: { s2: 'done' } } as any)
+  expect(tiered.deny).toBe('field "mark": unit "s2" has a tier; mark it accepted or rejected')
+})
+
+test('0.20.0 (B1, B3): a 5-word label and an over-long note are shortened with adjusted lines, and the spawns that follow are allowed', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  const r: any = await declare($, w, [unit('c0b', 'sonnet', { label: 'Check K13 R7 F6 again' }), unit('d1', 'sonnet', { label: 'Write the state reducer tests' })], {
+    findings: [{ id: 'f1', class: 'relevant', note: 'n'.repeat(250) }],
+  })
+  expect(r.deny).toBeUndefined()
+  expect(r.result).toContain('adjusted: unit "c0b" label shortened to 4 words: "Check K13 R7 F6"')
+  expect(r.result).toContain('adjusted: unit "d1" label shortened to 4 words: "Write the state reducer"')
+  expect(r.result).toContain('adjusted: finding "f1" note shortened to 200 characters')
+  expect(boardOf(w).units.find(u => u.id === 'c0b')?.label).toBe('Check K13 R7 F6')
+  expect(boardOf(w).findings?.find(f => f.id === 'f1')?.note).toBe(`${'n'.repeat(199)}…`)
+  const byName: any = await spawn($, 'Check K13 R7 F6 again', { name: 'c0b' })
+  expect(byName).toEqual({ model: SONNET, agentId: 'agent-check' })
+  const byLabel: any = await spawn($, 'Write the state reducer tests')
+  expect(byLabel).toEqual({ model: SONNET, agentId: 'agent-write' })
+  expect(boxOf(boardOf(w), 'agent-write').unitId).toBe('d1')
+})
+
+test('0.20.0 (B2): a renew of a budget that is not spent is ignored with a note and changes no budget', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await start($)
+  await lightTask($, w)
+  const before = boardOf(w).delivery
+  expect(before).toBeDefined()
+  const r: any = await $.tool.call({ tool: BOARD_TOOL_FULL_NAME, wave: 2, delivery: { renew: 'expensive', limits: 'none known' } } as any)
+  expect(r.deny).toBeUndefined()
+  expect(r.result).toContain('adjusted: delivery renew expensive ignored: that budget is not spent')
+  const after = boardOf(w).delivery!
+  expect(after.grants).toEqual(before!.grants)
+  expect(after.exhausted).toEqual(before!.exhausted)
+  expect(after.limits).toBe('none known')
+  expect(boardOf(w).wave).toBe(2)
 })
 
 test('0.18.0: AgentBoard answer lines: R1 a unit that became ready, O1 a changed objective', async ($, on) => {
@@ -3375,6 +3422,19 @@ test('0.19.1: the git fingerprint is computed before and after a build or suite 
   ])
   expect(st.runs[0]!.init).toMatchObject({ cwd: '/work/main', timeoutMs: 2000 })
   expect(st.peak).toBe(3) // the three git commands run together, not one after another
+})
+
+test('0.20.0: a heredoc whose body says npm test computes no fingerprint; a real npm test does', async ($, on) => {
+  const w = world()
+  const st: { diff: string; fail: boolean; runs: { argv: string[]; init: any }[]; peak?: number } = { diff: '', fail: false, runs: [] }
+  gitStub(on, st)
+  engine(on, w)
+  await start($)
+  await lightTask($, w)
+  await $.tool.call({ tool: 'Bash', command: "cat > notes.md <<'EOF'\nrun npm test\nEOF", description: 'Write notes' } as any)
+  expect(st.runs).toEqual([])
+  await $.tool.call({ tool: 'Bash', command: 'npm test', description: 'Suite, expect all pass' } as any)
+  expect(st.runs.map(r => r.argv[1])).toContain('rev-parse') // the real suite run is fingerprinted
 })
 
 test('0.19.1: X2 releases a build rerun when the git fingerprint changed with no Edit, and holds it when it did not', async ($, on) => {
